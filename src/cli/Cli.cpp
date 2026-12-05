@@ -3,6 +3,7 @@
 #include "core/ClassList.h"
 #include "core/Compression.h"
 #include "core/Database.h"
+#include "core/Dump.h"
 #include "core/Folder.h"
 #include "core/Gameplay.h"
 #include "core/GenHeader.h"
@@ -42,6 +43,7 @@ namespace cli
   attribcli diff   <base> <database> [-o <out.amod>] [--no-was] [--class <name>]...
   attribcli export <database> <class>[/<collection>]... [-o <out.amod>]
                    [--children] [--field <name>]... [--exact] [--edit]
+  attribcli dump   <database> [-o <out.amod|out.json>] [--json] [--class <name>]...
   attribcli get    <database> <class>/<collection> [<field>...]
   attribcli convert <database> <script.nfsms> [-o <out.amod>] [--vlted]
   attribcli list   <database> [<class>]
@@ -96,6 +98,12 @@ export: `collection` statements that recreate collections (a class name
 alone: every collection of it). --children adds what's under them, --field
 only those fields, --exact makes applying it revert what it doesn't list,
 --edit writes `edit` blocks instead (the collections must exist).
+
+dump: the whole database as a mod script: every vault, every class (fields
+and static values) and every collection with its own values, classes and
+children by name, so two dumps compare line by line. Applied to the database
+it came from, it changes nothing. --json (or an -o ending in .json) writes it
+as JSON, for other tools; --class limits it to those classes.
 
 get: a collection's values as a script; with fields, those (inherited ones
 too, marked).
@@ -249,6 +257,7 @@ which decides how values read; lines that fail come out as comments.
 					if (cmd == "check") return check(rest);
 					if (cmd == "diff") return diff(rest);
 					if (cmd == "export") return exportCmd(rest);
+					if (cmd == "dump") return dump(rest);
 					if (cmd == "get") return get(rest);
 					if (cmd == "list") return list(rest);
 					if (cmd == "info") return info(rest);
@@ -1051,6 +1060,26 @@ which decides how values read; lines that fail come out as comments.
 				st.editOnly = a.has("--edit");
 				for (const std::string& f : a.all("--field")) st.fields.insert(StringHash32(f));
 				write(sc::Print(sc::NewScript(*db, sc::Export(*db, cols, st))), a.get("-o"));
+				return 0;
+			}
+
+			int dump(const std::vector<std::string>& in)
+			{
+				const Args a = Parse(in, { "-o", "--class" }, { "--json" });
+				if (a.positional.size() != 1) throw Failed{ "dump takes a database" };
+				auto db = load(a.positional[0]);
+				sc::DumpSettings st;
+				for (const std::string& name : a.all("--class"))
+				{
+					const uint32_t key = name.size() > 2 && name[0] == '0' && (name[1] == 'x' || name[1] == 'X')
+						? uint32_t(std::strtoul(name.c_str() + 2, nullptr, 16)) : StringHash32(name);
+					if (!db->findClass(key)) throw Failed{ "the database has no class " + name };
+					st.classes.insert(key);
+				}
+				const std::string out = a.get("-o");
+				std::string ext = ToUtf8(FromUtf8(out).extension());
+				for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+				write(a.has("--json") || ext == ".json" ? sc::DumpJson(*db, st) : sc::Print(sc::Dump(*db, st)), out);
 				return 0;
 			}
 

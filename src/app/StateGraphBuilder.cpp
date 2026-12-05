@@ -15,6 +15,7 @@
 #include <cfloat>
 #include <cmath>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -610,6 +611,83 @@ namespace app
 		return true;
 	}
 
+	bool App::importHandlerLua(const std::string& path)
+	{
+		if (!sbHandler_ || !db_) return false;
+		const std::u8string u = std::filesystem::path(std::u8string(path.begin(), path.end())).filename().u8string();
+		const std::string file(u.begin(), u.end());
+		auto failed = [&](const std::string& why)
+		{
+			sbStatus_ = "Could not import " + file + ": " + why;
+			sbStatusError_ = true;
+			log(LogLevel::Error, sbStatus_);
+			return false;
+		};
+		LuaFile f;
+		try
+		{
+			f = ReadLuaFile(ReadFile(path));
+		}
+		catch (const std::exception& e)
+		{
+			return failed(e.what());
+		}
+		const lua::Version version = VersionOfChunk(*db_, HandlerChunk(*sbHandler_));
+		std::vector<std::string> warnings;
+		std::string status;
+		bool exact = true;
+		Bytes chunk;
+		if (f.kind == LuaFile::Kind::Source)
+		{
+			sbSource_ = f.source;
+			const lua::CompileResult r = lua::Compile(f.source, version);
+			if (r.ok()) chunk = r.chunk;
+			status = "Imported " + file + ".";
+		}
+		else
+		{
+			if (f.version != version)
+				return failed(std::string("it holds a ") + LuaVersionName(f.version) + " chunk, and this handler takes " + LuaVersionName(version) + ".");
+			try
+			{
+				lua::DecompileResult r = lua::Decompile(f.chunk);
+				sbSource_ = r.source;
+				warnings = r.warnings;
+				exact = r.exact;
+			}
+			catch (const std::exception& e)
+			{
+				return failed(std::string("it doesn't decompile: ") + e.what());
+			}
+			chunk = f.chunk;
+			status = "Imported " + file + (f.kind == LuaFile::Kind::Packed ? " (packed bytecode)" : " (a compiled chunk)") +
+				(exact ? ", decompiled; it compiles back to the same bytecode." : ", decompiled, but compiling it back gives different bytecode; check it before saving.");
+		}
+		luaEditor_.invalidate(); // a step in the editor's own undo
+		luaEditor_.clearMarks();
+		sbWarnings_ = warnings;
+		// The function the game calls for this handler.
+		const std::string fn = HandlerFunction(*db_, db_->names().format(sbHandler_->key));
+		bool named = true;
+		if (!chunk.empty())
+		{
+			const lua::ChunkInfo info = lua::Inspect(chunk);
+			if (std::find(info.globalsSet.begin(), info.globalsSet.end(), fn) == info.globalsSet.end())
+			{
+				named = false;
+				std::string defined;
+				for (const std::string& g : info.globalsSet) defined += (defined.empty() ? "" : ", ") + g;
+				status += " It doesn't define " + fn + ", the function the game calls for this handler" +
+					(defined.empty() ? std::string() : " (it defines " + defined + ")") + ": rename it before Compile & Save.";
+			}
+		}
+		if (named) status += " Compile & Save puts it into the handler.";
+		sbStatus_ = status;
+		sbStatusError_ = !exact || !named;
+		log(sbStatusError_ ? LogLevel::Warning : LogLevel::Info, sbStatus_);
+		return true;
+	}
+
 	void App::drawCodeEditor()
 	{
 		const KeyNames& names = db_->names();
@@ -630,6 +708,17 @@ namespace app
 		ImGui::BeginDisabled(!edited);
 		if (ImGui::Button("Revert")) loadHandlerSource();
 		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (ImGui::Button("Import Lua..."))
+		{
+			if (auto p = host_.openFileDialog("Import Lua into " + path,
+					{ {"Lua source and compiled Lua", "*.lua;*.luac;*.out;*.bin;*.lzc"}, {"All files", "*.*"} }))
+				importHandlerLua(*p);
+		}
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Puts a file's Lua into the editor: Lua source, a chunk compiled in the game's format (%s, 4-byte\n"
+				"float numbers) or bytecode packed as the game stores it, decompiled. Compile & Save then puts it into the handler.",
+				LuaVersionName(VersionOfChunk(*db_, HandlerChunk(*sbHandler_))));
 		ImGui::SameLine();
 		Checkbox("Disassembly", &sbShowDisassembly_);
 		ImGui::SameLine();

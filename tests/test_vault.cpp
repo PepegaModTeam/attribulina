@@ -8,6 +8,7 @@
 #include "core/Game.h"
 #include "core/Gameplay.h"
 #include "core/Hash.h"
+#include "core/Install.h"
 #include "core/Pack.h"
 #include "core/Schema.h"
 #include "core/Script.h"
@@ -529,4 +530,47 @@ TEST("vaults: a pack that fails to load partway leaves the database as it was (c
         }
     CHECK_EQ(elsewhere, size_t(0));
     CHECK(script::CloneDatabase(db)->collectionCount() == fresh.collectionCount());
+}
+
+TEST("packs: attributes.bin under another name opens alone, and a folder holding one beside attributes.bin leaves it out") {
+    // The user's report: opening "attributes - russian.bin" loaded the
+    // attributes.bin beside it first, so the Files tab showed both.
+    namespace fs = std::filesystem;
+    const fs::path src = test::DataPath("attrib/databases/pc/prostreet-vanilla");
+    if (!fs::exists(src / "ATTRIBUTES.BIN")) return;
+    const fs::path dir = fs::temp_directory_path() / "attribulina_renamed_database";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    fs::copy_file(src / "ATTRIBUTES.BIN", dir / "ATTRIBUTES.BIN");
+    fs::copy_file(src / "ATTRIBUTES.BIN", dir / "attributes - russian.bin");
+    fs::copy_file(src / "FE_ATTRIB.BIN", dir / "FE_ATTRIB.BIN");
+    const std::string russian = (dir / "attributes - russian.bin").string();
+
+    CHECK(HoldsDatabase(russian));
+    CHECK(!HoldsDatabase((dir / "FE_ATTRIB.BIN").string()));
+    CHECK(DatabaseFileFor(russian) == russian);
+    CHECK(DatabaseFileFor((dir / "FE_ATTRIB.BIN").string()) == (dir / "ATTRIBUTES.BIN").string());
+
+    // The folder: attributes.bin and FE_ATTRIB.BIN, the copy skipped with why.
+    size_t loaded = 0;
+    bool skippedCopy = false;
+    for (const FolderFile& f : FolderPacks(dir.string())) {
+        loaded += f.skipped.empty();
+        if (f.path == russian) skippedCopy = f.skipped.find("database file of its own") != std::string::npos;
+    }
+    CHECK_EQ(loaded, size_t(2));
+    CHECK(skippedCopy);
+
+    // The file alone: its own classes, no second pack, the game read from it.
+    const Detection d = DetectTarget(russian);
+    CHECK(d.certain && d.target.game == Game::ProStreet && d.target.platform == Platform::PC);
+    Database db;
+    std::vector<std::string> moved;
+    install::LoadPacks(db, russian, moved);
+    CHECK_EQ(db.packs().size(), size_t(1));
+    CHECK(db.packs().size() == 1 && db.packs().front()->path == russian);
+    CHECK(db.hasSchema() && !db.classes().empty());
+    for (const auto& pk : db.packs())
+        for (const auto& v : pk->vaults) CHECK(v->warnings.empty());
+    fs::remove_all(dir);
 }

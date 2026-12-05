@@ -49,10 +49,11 @@ namespace attrib::script
 
 	// The newest format this build reads. 2 added append, remove by value,
 	// resize by, indices from the end ([-1]) and conditions on the database
-	// (exists, has, own, count, comparisons, contains). A script is printed with
-	// the lowest format that reads it (FormatNeeded), so one that uses none of
-	// those still opens in a build that reads 1.
-	constexpr int kVersion = 2;
+	// (exists, has, own, count, comparisons, contains); 3 added file "..."
+	// values (a blob's Lua from a file). A script is printed with the lowest
+	// format that reads it (FormatNeeded), so one that uses none of those still
+	// opens in a build that reads 1.
+	constexpr int kVersion = 3;
 	constexpr const char* kExtension = ".amod";
 
 	// 1-based line and column.
@@ -89,6 +90,11 @@ namespace attrib::script
 			Struct, // { member = value, ... }: members not listed keep their values
 			Bytes,  // bytes "0a 0b ...": the value's raw bytes
 			Lua,    // lua "source": a handler compiled and packed when applied
+			// file "path" (format 3): a blob's data from a file, read when applied,
+			// its path from the folder of the script it is written in. The file
+			// is Lua source (compiled), a compiled chunk or a packed blob (both in
+			// the game's format; a chunk is packed, a packed blob goes in as it is).
+			File,
 			Binary, // items[0] op items[1]; op is + - * /
 			Negate, // -items[0]
 		} kind = Kind::Word;
@@ -270,9 +276,9 @@ namespace attrib::script
 	bool HasUnreadIncludes(const Script& script);
 	// Script text; Parse(Print(s)) gives s back (comments included).
 	std::string Print(const Script& script);
-	// The lowest format version that reads these statements: 2 when one uses
-	// what format 2 added (kVersion's comment), else 1. Included scripts aren't
-	// counted; each says its own.
+	// The lowest format version that reads these statements: 3 when one uses
+	// what format 3 added, else 2 when one uses what format 2 added (kVersion's
+	// comment), else 1. Included scripts aren't counted; each says its own.
 	int FormatNeeded(const std::vector<Statement>& statements);
 	std::string PrintValue(const Value& v);
 	std::string Quote(std::string_view text);

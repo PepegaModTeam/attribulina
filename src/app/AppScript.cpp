@@ -4,6 +4,7 @@
 
 #include "App.h"
 
+#include "core/Dump.h"
 #include "core/Nfsms.h"
 #include "core/Script.h"
 
@@ -389,6 +390,32 @@ namespace app
 		scriptPath_ = path;
 		scriptSaved_ = scriptText_;
 		log(LogLevel::Info, "Saved the script to " + path);
+		return true;
+	}
+
+	bool App::dumpDatabase(const std::string& path, bool json)
+	{
+		if (!db_) return false;
+		std::string text;
+		try
+		{
+			text = json ? sc::DumpJson(*db_) : sc::Print(sc::Dump(*db_));
+		}
+		catch (const std::exception& e)
+		{
+			log(LogLevel::Error, "Could not dump the database: " + std::string(e.what()));
+			return false;
+		}
+		std::ofstream out(FromUtf8(path), std::ios::binary | std::ios::trunc);
+		out << text;
+		if (!out)
+		{
+			log(LogLevel::Error, "Could not write " + path);
+			return false;
+		}
+		size_t collections = 0;
+		for (const auto& cls : db_->classes()) collections += cls->collections.size();
+		log(LogLevel::Info, "Wrote " + std::to_string(db_->classes().size()) + " classes and " + std::to_string(collections) + " collections to " + path);
 		return true;
 	}
 

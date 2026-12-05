@@ -557,6 +557,51 @@ namespace attrib
 		return current ? lua::Version::Lua51 : lua::Version::Lua50;
 	}
 
+	const char* LuaVersionName(lua::Version v)
+	{
+		return v == lua::Version::Lua51 ? "Lua 5.1" : "Lua 5.0";
+	}
+
+	LuaFile ReadLuaFile(ByteSpan data)
+	{
+		LuaFile f;
+		if (data.empty()) throw FormatError("the file is empty");
+		auto chunkOf = [&](Bytes chunk, const char* what)
+		{
+			const std::optional<lua::Version> v = lua::DetectVersion(chunk);
+			if (!v)
+				throw FormatError(std::string(what) + " a compiled Lua chunk in the game's format (Lua 5.0 or 5.1 with 4-byte float numbers, "
+					"as the game's compiler and Attribulina write them; stock luac writes 8-byte numbers)");
+			lua::Inspect(chunk); // throws on a malformed chunk
+			f.version = *v;
+			f.chunk = std::move(chunk);
+		};
+		if (ParseLzHeader(data))
+		{
+			Bytes chunk;
+			try
+			{
+				chunk = Decompress(data);
+			}
+			catch (const std::exception& e)
+			{
+				throw FormatError(std::string("the packed block doesn't unpack: ") + e.what());
+			}
+			f.kind = LuaFile::Kind::Packed;
+			chunkOf(std::move(chunk), "it is packed as the game packs bytecode, but what it holds isn't");
+			return f;
+		}
+		if (data.size() >= 4 && data[0] == 0x1B && data[1] == 'L' && data[2] == 'u' && data[3] == 'a')
+		{
+			f.kind = LuaFile::Kind::Chunk;
+			chunkOf(Bytes(data.begin(), data.end()), "it isn't");
+			return f;
+		}
+		f.source.assign(data.begin(), data.end());
+		if (f.source.rfind("\xEF\xBB\xBF", 0) == 0) f.source.erase(0, 3);
+		return f;
+	}
+
 	lua::Version VersionOfChunk(const Database& db, ByteSpan chunk)
 	{
 		return lua::DetectVersion(chunk).value_or(LuaVersionOf(db));

@@ -117,7 +117,7 @@ namespace app
 		}
 		const std::unordered_set<std::string>& AmodValues()
 		{
-			static const std::unordered_set<std::string> k = { "true", "false", "null", "bytes", "lua", "bool", "number", "integer", "choice", "text" };
+			static const std::unordered_set<std::string> k = { "true", "false", "null", "bytes", "lua", "file", "bool", "number", "integer", "choice", "text" };
 			return k;
 		}
 		const std::unordered_set<std::string>& LuaKeywords()

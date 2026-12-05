@@ -23,7 +23,9 @@ namespace attrib
 	// attributes.bin first (it defines the classes), then the other packs by
 	// name. A .bin is skipped when its .lzc twin is there (the .lzc is the file
 	// the game loads; the .bin holds the same vaults), and so is any .bin or
-	// .lzc that isn't an attribute pack (GLOBALB.LZC is a compressed bundle).
+	// .lzc that isn't an attribute pack (GLOBALB.LZC is a compressed bundle)
+	// or holds a database of its own (attributes.bin under another name, such
+	// as "attributes - russian.bin").
 	// World's event vaults follow, from the gc.vaults folder inside it (only
 	// the files directly in it). A pack VaultLib wrote beside attributes.bin
 	// that has the name of one of them is OGVI's save of that event vault: it
@@ -33,7 +35,8 @@ namespace attrib
 
 	// The attributes.bin that defines the classes of the pack at `pack`: the one
 	// beside it, or for one of World's event vaults (gc.vaults\x.bin), the one
-	// in the folder above.
+	// in the folder above. A pack that holds a database itself (attributes.bin
+	// under another name) is its own: `pack` comes back.
 	std::optional<std::string> DatabaseFileFor(const std::string& pack);
 
 	// Where World's event vault file `file` ("x.bin") goes for the database
@@ -44,6 +47,10 @@ namespace attrib
 
 	// A VPAK, a compressed one, or one of World's event vaults.
 	bool LooksLikePack(const std::string& path);
+
+	// The pack at `path` holds a DatabaseLoadData (the type table and classes,
+	// as attributes.bin does). False for a file that isn't a pack.
+	bool HoldsDatabase(const std::string& path);
 
 	// `name` in `dir`, matched case-insensitively.
 	std::optional<std::string> FindFileNoCase(const std::string& dir, const std::string& name);

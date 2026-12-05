@@ -2231,6 +2231,36 @@ namespace app
 			if (ImGui::MenuItem("Export Changes as Script...", nullptr, false, db_ != nullptr)) request(Pending::ExportChanges);
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Writes what you changed as a script in the Script panel, to save and share");
+			static const struct
+			{
+				const char* label;
+				bool json;
+				const char* filter;
+				const char* ext;
+				const char* tip;
+			} kDumps[] = {
+				{ "Dump Database as Mod Script...", false, "Mod scripts", ".amod",
+				  "Writes every vault, class and collection to one .amod file, with classes and each collection's\n"
+				  "children in name order, so two dumps compare line by line. Applied to this database, it changes nothing." },
+				{ "Dump Database as JSON...", true, "JSON files", ".json",
+				  "Writes every vault, class and collection to one .json file for other tools: each class's fields\n"
+				  "with their types, offsets and sizes, and each collection's values as mod scripts write them." },
+			};
+			for (const auto& d : kDumps)
+			{
+				if (ImGui::MenuItem(d.label, nullptr, false, db_ != nullptr))
+				{
+					const std::string folder = databaseFolder();
+					const std::string name = (folder.empty() ? std::string("database") : ToUtf8(FromUtf8(folder).filename())) + d.ext;
+					if (auto p = host_.saveFileDialog(d.label, name, { {d.filter, std::string("*") + d.ext} }))
+					{
+						std::string path = *p;
+						if (FromUtf8(path).extension().empty()) path += d.ext;
+						dumpDatabase(path, d.json);
+					}
+				}
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", d.tip);
+			}
 			ImGui::Separator();
 			if (ImGui::MenuItem("Load Key Names..."))
 			{

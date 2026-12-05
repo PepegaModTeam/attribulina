@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <unordered_set>
 
 namespace attrib::script
@@ -235,7 +236,7 @@ namespace attrib::script
 		class Applier
 		{
 		public:
-			Applier(Database& db, const Script& sc, const ApplySettings& st) : db_(db), sc_(sc), st_(st)
+			Applier(Database& db, const Script& sc, const ApplySettings& st) : db_(db), sc_(sc), st_(st), folder_(sc.folder)
 			{
 			}
 
@@ -1120,6 +1121,69 @@ namespace attrib::script
 				std::memcpy(b.bytes.data() + off, bytes.data(), bytes.size());
 			}
 
+			// A file "..." value's file as a blob's data: Lua source compiled for
+			// `version`, a compiled chunk packed, or a packed blob as it is.
+			Bytes blobFromFile(const Value& v, lua::Version version)
+			{
+				namespace fs = std::filesystem;
+				const std::string what = "file " + Quote(v.text);
+				std::string written = v.text;
+				std::replace(written.begin(), written.end(), '\\', '/'); // as on Windows
+				fs::path p(std::u8string(written.begin(), written.end()));
+				if (p.is_relative())
+				{
+					if (folder_.empty())
+						fail(v.pos, what + ": a script that isn't saved has no folder for a relative path; save it first, or give the full path");
+					p = fs::path(std::u8string(folder_.begin(), folder_.end())) / p;
+				}
+				const std::u8string u = p.lexically_normal().u8string();
+				const std::string path(u.begin(), u.end());
+				Bytes data;
+				try
+				{
+					data = ReadFile(path);
+				}
+				catch (const std::exception&)
+				{
+					fail(v.pos, what + ": can't read " + path);
+				}
+				LuaFile f;
+				try
+				{
+					f = ReadLuaFile(data);
+				}
+				catch (const std::exception& e)
+				{
+					fail(v.pos, what + ": " + e.what());
+				}
+				if (f.kind == LuaFile::Kind::Source)
+				{
+					lua::CompileResult r = lua::Compile(f.source, version);
+					if (!r.ok()) fail(v.pos, what + ": Lua: " + r.error);
+					f.chunk = std::move(r.chunk);
+				}
+				else if (f.version != version)
+				{
+					fail(v.pos, what + " holds a " + LuaVersionName(f.version) + " chunk, and this blob takes " + LuaVersionName(version));
+				}
+				checkFunction(f.chunk, what);
+				// A packed blob goes in as it is.
+				return f.kind == LuaFile::Kind::Packed ? data : CompressBest(f.chunk);
+			}
+
+			// In a gameplay handler, the chunk defines the function the game calls.
+			void checkFunction(const Bytes& chunk, const std::string& what)
+			{
+				if (!in_ || in_->classKey != StringHash32("gameplay")) return;
+				const lua::ChunkInfo info = lua::Inspect(chunk);
+				const std::string fn = HandlerFunction(db_, names().format(in_->key));
+				if (std::find(info.globalsSet.begin(), info.globalsSet.end(), fn) != info.globalsSet.end()) return;
+				std::string defined;
+				for (const std::string& g : info.globalsSet) defined += (defined.empty() ? "" : ", ") + g;
+				warn(what + " doesn't define " + fn + ", the function the game calls for " + names().format(in_->key) +
+					(defined.empty() ? std::string() : " (it defines " + defined + ")"));
+			}
+
 			void setBlob(DataBlock& b, uint32_t off, const Bytes& data)
 			{
 				// The data it holds already: nothing changes, not even an mSize short of it (TypeLayouts.h).
@@ -1146,6 +1210,8 @@ namespace attrib::script
 					assignBytes(b, off, vt, v);
 					return;
 				}
+				if (v.kind == Value::Kind::File && vt.kind != TypeKind::Blob)
+					fail(v.pos, "file " + Quote(v.text) + " goes into a blob (a handler's bytecode), and this is " + vt.typeName);
 				uint8_t* p = b.bytes.data() + off;
 				const bool isNull = v.kind == Value::Kind::Word && v.text == "null";
 				auto tuple = [&](size_t n) -> const std::vector<ValuePtr>&
@@ -1407,7 +1473,8 @@ namespace attrib::script
 							setBlob(b, off, {});
 							return;
 						}
-						if (v.kind != Value::Kind::Lua) fail(v.pos, "a blob takes bytes \"...\", lua \"...\" or null");
+						if (v.kind != Value::Kind::Lua && v.kind != Value::Kind::File)
+							fail(v.pos, "a blob takes bytes \"...\", lua \"...\", file \"...\" or null");
 						// The version of the chunk there, else the game's (Gameplay.h LuaVersionOf).
 						lua::Version version = LuaVersionOf(db_);
 						try
@@ -1417,6 +1484,11 @@ namespace attrib::script
 						}
 						catch (const std::exception&)
 						{
+						}
+						if (v.kind == Value::Kind::File)
+						{
+							setBlob(b, off, blobFromFile(v, version));
+							return;
 						}
 						const lua::CompileResult r = lua::Compile(v.text, version);
 						if (!r.ok()) fail(v.pos, "Lua: " + r.error);
@@ -1491,9 +1563,10 @@ namespace attrib::script
 					message(Message::Level::Warning, {}, "no \"attribulina " + std::to_string(need) + "\" line at the top; reading it as format " +
 							std::to_string(need));
 				else if (first && first->kind == K::Header && first->number < need)
-					message(Message::Level::Warning, first->pos, "this script uses format " + std::to_string(need) + " statements (append, conditions on the "
-							"database, ...) but its first line says " + std::to_string(first->number) + ": make it \"attribulina " +
-							std::to_string(need) + "\" so that older versions of Attribulina say they can't read it");
+					message(Message::Level::Warning, first->pos, "this script uses format " + std::to_string(need) +
+							(need >= 3 ? " values (file \"...\")" : " statements (append, conditions on the database, ...)") + " but its first line says " +
+							std::to_string(first->number) + ": make it \"attribulina " + std::to_string(need) +
+							"\" so that older versions of Attribulina say they can't read it");
 				checkGame(sc_);
 			}
 			// The `game` line names the game and platform the script was made for.
@@ -1524,16 +1597,18 @@ namespace attrib::script
 			void include(const Statement& s)
 			{
 				if (!s.included) fail(s.pos, "include " + Quote(s.text) + " wasn't read");
-				const std::string outerFile = file_;
+				const std::string outerFile = file_, outerFolder = folder_;
 				const Pos outerAt = at_;
 				if (file_.empty()) at_ = s.pos;
 				file_ = s.included->source;
+				folder_ = s.included->folder;
 				const bool outerEvery = everyPlatform_;
 				everyPlatform_ = false;
 				checkGame(*s.included);
 				top(s.included->statements);
 				everyPlatform_ = outerEvery;
 				file_ = outerFile;
+				folder_ = outerFolder;
 				at_ = outerAt;
 			}
 
@@ -2025,6 +2100,7 @@ namespace attrib::script
 			void block(Collection& c, const std::vector<Statement>& body, std::set<uint32_t>* assigned)
 			{
 				endian_ = c.vault ? c.vault->raw.endian : Endian::Little;
+				in_ = &c;
 				for (const Statement& s : body)
 				{
 					pos_ = s.pos;
@@ -2356,6 +2432,11 @@ namespace attrib::script
 			// Running an included script: its path, and the include line in sc_ that
 			// led to it ("" for sc_ itself).
 			std::string file_;
+			// The folder of the script running (sc_'s or an included one's), where
+			// a file "..." value's relative path starts.
+			std::string folder_;
+			// The collection whose block is running (a handler's name for file "...").
+			const Collection* in_ = nullptr;
 			Pos at_;
 			Endian endian_ = Endian::Little;
 			bool softRange_ = false;     // a condition reading: an index past the end throws OutOfRange

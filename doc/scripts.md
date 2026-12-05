@@ -32,9 +32,9 @@ Configurators still get what they need: options the user sets before applying, u
 
 ## Files and names
 
-Scripts are UTF-8 text. A statement ends at the end of the line or at `;`, and `#` starts a comment. The first statement is `attribulina 1` or `attribulina 2`, the format version. A script without it still applies, with a warning.
+Scripts are UTF-8 text. A statement ends at the end of the line or at `;`, and `#` starts a comment. The first statement is `attribulina 1`, `2` or `3`, the format version. A script without it still applies, with a warning.
 
-Format 2 added `append`, `remove ... = value`, `resize ... by`, indices counted from the end (`Cars[-1]`) and conditions on the database (`exists`, `has`, `own`, `count`, comparisons and `contains`). The editor writes the lowest format that reads a script, so one that uses none of these still says 1 and opens in an older Attribulina, which refuses a 2 with "this script needs a newer Attribulina". A script whose first line says 1 but uses format 2 statements applies here with a warning to change the line.
+Format 2 added `append`, `remove ... = value`, `resize ... by`, indices counted from the end (`Cars[-1]`) and conditions on the database (`exists`, `has`, `own`, `count`, comparisons and `contains`). The editor writes the lowest format that reads a script, so one that uses none of these still says 1 and opens in an older Attribulina, which refuses a 2 with "this script needs a newer Attribulina". A script whose first line says 1 but uses format 2 statements applies here with a warning to change the line. Format 3 added `file "..."` values, a handler's Lua from a file (below), and the same rules hold for it.
 
 - A collection is `class/collection`: `pvehicle/street`. Gameplay collections are named by paths and keep their slashes: `gameplay/prostreet_career/bins/race_bin_an_2_1/gr_1`.
 - A name with spaces or other odd characters goes in quotes: `frontend/"$1 CAYMAN"`.
@@ -46,7 +46,7 @@ Format 2 added `append`, `remove ... = value`, `resize ... by`, indices counted 
 
 | Statement | What it does |
 | --- | --- |
-| `attribulina 2` | The format version (1 or 2). |
+| `attribulina 2` | The format version (1, 2 or 3). |
 | `game prostreet_pc` | The game and platform the script was made for (see below), or `prostreet_all` for every platform. Another game or platform gives a warning; the values still apply, typed by the fields they go into. |
 | `title`, `author`, `version`, `description`, `url` | Text the editor shows before applying. |
 | `option ...` | A setting asked for when the script is applied (see Options). |
@@ -134,7 +134,7 @@ Values are typed when they are applied, by the field they go into. `a/b` is a re
 | vectors, colours | `(x, y, z, w)`. A colour's four bytes are given in memory order, `(a, r, g, b)`. |
 | matrix | Four rows: `((1, 0, 0, 0), (0, 1, 0, 0), ...)`. |
 | curve | `{ xMin = 0, xMax = 100, yMin = 0, yMax = 1, X = [0, 0.5, 1], Y = [0, 0.8, 1] }`, with X and Y normalised to 0..1 the way they are stored. Y2 is recomputed unless the curve gives `Y2 = [...]`. Where X repeats or goes back down, as some mods leave it, no spline passes through every point: each run of rising X gets its own, and Y2 is 0 at the points where X turns back. Undercover's curves have a `graphScale` too. |
-| blob | `lua """source"""`: a handler's Lua, compiled with Lua 5.0 and packed the way the State Graph Builder does it. `bytes "0a 0b ..."` for other blobs, `null` for none. |
+| blob | `lua """source"""`: a handler's Lua, compiled with the game's Lua (5.0, or 5.1 for current-gen Undercover and World) and packed the way the State Graph Builder does it. `file "handlers/race.lua"` takes it from a file (below). `bytes "0a 0b ..."` for other blobs, `null` for none. |
 | struct | `{ member = value, ... }`. Members it doesn't list keep their values. |
 | arrays | `[a, b, c]` sets the length and the elements. A struct's fixed-size array needs exactly its length. |
 | anything | `bytes "..."`: the value's exact bytes. |
@@ -222,6 +222,24 @@ if $kits { include "parts/kits.amod" }
 
 In the editor, the Script panel's script has a folder once it has been saved, so an unsaved one can include full paths only. The console line includes from the panel script's folder. The Apply prompt lists the scripts a script includes. `attribcli` takes relative paths in `-e` statements and in a script on standard input from the current folder, and `attribcli check` lists what a script includes.
 
+## Handlers' Lua from files
+
+`file "path"` (format 3) sets a handler's bytecode from a file instead of Lua written into the script:
+
+```
+attribulina 3
+edit gameplay/basicrace/stategraph_basicrace_racing_handler_notifyescaped {
+    bytecode = file "handlers/notifyescaped.lua"
+}
+```
+
+- The file can be Lua source, which is compiled as `lua """..."""` is. It can also be a chunk compiled in the game's format: Lua 5.0 or 5.1 with 4-byte float numbers, as the game's compiler and Attribulina write them. Stock `luac` writes 8-byte numbers, which the game can't read, and such a chunk is refused. Or it can be bytecode packed the way the game stores it, an LZ block such as one exported from another database. A chunk is packed with the game's own packer; packed bytecode goes in as it is.
+- The file's first bytes decide which it is, not its name. A source file saved with a UTF-8 byte order mark reads fine.
+- A chunk of the other Lua version is refused: a Pro Street handler takes 5.0, a World handler 5.1.
+- In a gameplay handler, a file that doesn't define the function the game calls for it (`h_` and the hash of its path; in Most Wanted, the handler's name) gives a warning naming the functions it does define. The State Graph Builder refuses such code; a script sets it anyway.
+- Paths start from the folder of the script the line is in, as `include` paths do, so a mod's folder can hold its handlers next to its scripts. An included script's paths start from its own folder. An unsaved script in the editor takes full paths only. `/` and `\` both work.
+- The file is read when the value is applied, so the script stops at that line when the file is missing or doesn't compile.
+
 ## Applying
 
 Statements apply in order, and an included script's where its `include` is. The first error stops the script with its file, line and column: `mod.amod:12:5: pvehicle has no field MAX_RPMM`.
@@ -244,6 +262,29 @@ In the editor, the Script panel (View > Script) holds one script, with line numb
 - File > Export Changes as Script...: everything that changed since the files were saved, or since the originals (the `.bak` files the first save keeps), with `was` for the old values.
 
 File > Apply Script... applies a file without opening it in the panel.
+
+## Dumping a database
+
+File > Dump Database as Mod Script... writes the whole open database to one `.amod` file, and `attribcli dump` does the same. It holds a comment naming the files and their vaults, then `create vault` for every vault but the database's own, then a `class` statement for every class with its fields and static values, then every collection as a `collection` statement with its parent, vault and own values. Classes go by name, and so do each collection's children, so two dumps of different databases (two games' versions, a modded copy) line up in a diff tool. Applied to the database it came from, a dump changes nothing; the tests check that for Pro Street's four packs. The four Pro Street PC packs make a 16 MB dump.
+
+File > Dump Database as JSON... (`attribcli dump --json`) writes the same as JSON for other tools:
+
+```
+{
+  "format": "attribulina dump",
+  "version": 1,
+  "game": "prostreet_pc",
+  "folder": "GLOBAL",
+  "files": [{"file": "ATTRIBUTES.BIN", "compression": null, "vaults": ["db"]}, ...],
+  "classes": [{"name": "pvehicle", "key": "0x4A97EC8F", "vault": "db", "collections": 88, "settings": {"reserve": 187},
+               "fields": [{"name": "MODEL", "key": "0x9047C9E0", "storage": "layout", "type": "Attrib::StringKey", "offset": 0, "size": 8}, ...]},
+              ...],
+  "collections": [{"class": "pvehicle", "name": "default", "key": "0xEEC2271A", "parent": null, "vault": "db",
+                   "values": {"ENGINE_POSITION": "ENGINE_REAR", "RandomOpponent": false, ...}}, ...]
+}
+```
+
+A class's `settings` are the stored values the layout rules don't give (see Classes), `static` holds its static fields' values, and a field's `count` is an array's length. Values read as they do in a script. Numbers, `true`, `false` and `null` are JSON's own. Names, enum values, keys, references (`"simsurface/default"`) and text are strings. Vectors, colours, matrices and arrays are lists, and structs are objects. A number JSON can't hold (hex, `nan`, `inf`) is a string, `bytes "..."` is `{"bytes": "0a 0b"}`, and a handler's Lua is `{"lua": "source"}`. A text that isn't UTF-8 keeps each odd byte as the character of that number (`\u00e9`).
 
 A diff between two databases compares only packs that both have open. World's event vault files are the exception: when both sides loaded `gc.vaults`, a file only one side has was made or deleted. A diff gives, in this order:
 
@@ -289,6 +330,8 @@ attribcli check mod.amod [GLOBAL]                     # reads it, lists its opti
 attribcli diff vanilla/GLOBAL modded/GLOBAL -o mine.amod
 attribcli export GLOBAL pvehicle/911gt3 --children -o 911.amod
 attribcli export GLOBAL car --field isBoosterPack --edit
+attribcli dump GLOBAL -o everything.amod              # the whole database; -o x.json or --json for JSON
+attribcli dump GLOBAL --class pvehicle --json         # one class and its collections
 attribcli get GLOBAL pvehicle/street [HornType ...]   # values as script text; inherited ones are marked
 attribcli list GLOBAL [pvehicle]                      # classes, or one class's collections as a tree
 attribcli header GLOBAL mod_racer -o mod_racer.h      # the class's Attrib::Gen header (doc/classes.md)

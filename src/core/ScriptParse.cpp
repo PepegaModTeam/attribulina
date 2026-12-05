@@ -1412,9 +1412,9 @@ namespace attrib::script
 						v->text = next().text;
 						return v;
 					case Token::T::Word:
-						if ((k.text == "bytes" || k.text == "lua") && peek(1).t == Token::T::String)
+						if ((k.text == "bytes" || k.text == "lua" || k.text == "file") && peek(1).t == Token::T::String)
 						{
-							v->kind = k.text == "bytes" ? Value::Kind::Bytes : Value::Kind::Lua;
+							v->kind = k.text == "bytes" ? Value::Kind::Bytes : k.text == "lua" ? Value::Kind::Lua : Value::Kind::File;
 							next();
 							v->text = next().text;
 							return v;
@@ -1594,6 +1594,7 @@ namespace attrib::script
 				case Value::Kind::String: out += Quote(v.text); return;
 				case Value::Kind::Option: out += "$" + v.text; return;
 				case Value::Kind::Bytes: out += "bytes " + Quote(v.text); return;
+				case Value::Kind::File: out += "file " + Quote(v.text); return;
 				case Value::Kind::Lua:
 				{
 					// Lua source keeps its lines: """ unless it holds """ itself.
@@ -2088,16 +2089,33 @@ namespace attrib::script
 		}
 	} // namespace
 
+	namespace
+	{
+		bool HasFile(const ValuePtr& v)
+		{
+			if (!v) return false;
+			if (v->kind == Value::Kind::File) return true;
+			for (const ValuePtr& i : v->items)
+				if (HasFile(i)) return true;
+			for (const auto& m : v->members)
+				if (HasFile(m.second)) return true;
+			return false;
+		}
+	} // namespace
+
 	int FormatNeeded(const std::vector<Statement>& statements)
 	{
 		using K = Statement::Kind;
+		int need = 1;
 		for (const Statement& s : statements)
 		{
-			if (s.kind == K::Append || s.by || (s.kind == K::Remove && s.value) || PathNeeds2(s.path)) return 2;
-			if (s.kind == K::If && CondNeeds2(s.cond)) return 2;
-			if (FormatNeeded(s.body) > 1 || FormatNeeded(s.elseBody) > 1) return 2;
+			if (HasFile(s.value) || HasFile(s.was)) return 3;
+			if (s.kind == K::Append || s.by || (s.kind == K::Remove && s.value) || PathNeeds2(s.path)) need = 2;
+			if (s.kind == K::If && CondNeeds2(s.cond)) need = 2;
+			need = std::max({ need, FormatNeeded(s.body), FormatNeeded(s.elseBody) });
+			if (need == 3) return 3;
 		}
-		return 1;
+		return need;
 	}
 
 	std::string Print(const Script& script)

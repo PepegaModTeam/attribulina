@@ -129,6 +129,9 @@ namespace app
 		// into the nfsms window, run whole in that mode as a mod (traced, listed).
 		// The mode becomes the window's (NFS-VltEd compatible on or off).
 		void runNfsmsFile(bool vltEd);
+		// File > Dump Database as Mod Script / as JSON: every vault, class and
+		// collection into one file (core/Dump.h), for reading it elsewhere.
+		bool dumpDatabase(const std::string& path, bool json);
 		void requestOpenFolderDialog();
 		void requestOpenFileDialog();
 		// Why `path` can't join the open database: another folder, another
@@ -445,6 +448,11 @@ namespace app
 		// Compiles the edited source into the selected handler; false with
 		// sequenceStatus() saying why.
 		bool compileHandler();
+		// Import Lua: a file's Lua into the selected handler's editor (core
+		// ReadLuaFile: source as it is, a compiled chunk or packed bytecode
+		// decompiled), for Compile & Save to put in. False with
+		// sequenceStatus() saying why when it can't be read.
+		bool importHandlerLua(const std::string& path);
 		const std::string& sequenceStatus() const
 		{
 			return sbStatus_;

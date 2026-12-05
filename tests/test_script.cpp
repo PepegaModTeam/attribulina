@@ -4,13 +4,17 @@
 
 #include "Test.h"
 
+#include "core/ClassList.h"
 #include "core/Curve.h"
+#include "core/Dump.h"
 #include "core/Edit.h"
 #include "core/Folder.h"
 #include "core/Gameplay.h"
 #include "core/Hash.h"
 #include "core/Script.h"
 #include "core/Writer.h"
+#include "core/Compression.h"
+#include "core/lua/Lua.h"
 
 #include <algorithm>
 #include <cmath>
@@ -169,7 +173,7 @@ TEST("script: mistakes are reported with their line and column") {
     CHECK(error("attribulina 1\nedit pvehicle/a {\n    MAX_RPM 9000\n}\n").find("bad.amod:3:13: expected '=' after MAX_RPM") != std::string::npos);
     CHECK(error("edit pvehicle {\n}\n").find("bad.amod:1:15: expected '/'") != std::string::npos);
     CHECK(error("title \"open\n").find("unterminated string") != std::string::npos);
-    CHECK(error("attribulina 3\n").find("newer Attribulina") != std::string::npos);
+    CHECK(error("attribulina 4\n").find("newer Attribulina") != std::string::npos);
     CHECK(error("MAX_RPM = 3\n").find("unknown statement 'MAX_RPM'") != std::string::npos);
     CHECK(error("edit a/b {\n  X = 1\n").find("expected '}'") != std::string::npos);
     CHECK(error("option x choice \"X\"\n").find("needs choices") != std::string::npos);
@@ -1758,4 +1762,219 @@ TEST("script: PlaceAt reads the statement around the caret, inside a long if, pa
     // Inside the Lua: no statement, whatever it looks like.
     CHECK(sc::PlaceAt(text, sc::Pos{7, 3}).target.cls.empty());
     CHECK(sc::PlaceAt(text, sc::Pos{after + 1, 9}).target.cls.empty()); // the mistake
+}
+
+namespace {
+// Reads one JSON value and nothing after it (RFC 8259), for the dump's test.
+struct JsonReader {
+    std::string_view s;
+    size_t i = 0;
+    void ws() {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
+    }
+    bool eat(char c) {
+        ws();
+        if (i < s.size() && s[i] == c) {
+            ++i;
+            return true;
+        }
+        return false;
+    }
+    bool str() {
+        if (!eat('"')) return false;
+        while (i < s.size() && s[i] != '"') {
+            if (static_cast<unsigned char>(s[i]) < 0x20) return false;
+            if (s[i] == '\\') {
+                ++i;
+                if (i >= s.size()) return false;
+                if (s[i] == 'u') {
+                    for (int k = 1; k <= 4; ++k)
+                        if (i + k >= s.size() || !std::isxdigit(static_cast<unsigned char>(s[i + k]))) return false;
+                    i += 4;
+                } else if (std::string_view("\"\\/bfnrt").find(s[i]) == std::string_view::npos) return false;
+            }
+            ++i;
+        }
+        return eat('"');
+    }
+    bool value(int depth = 0) {
+        ws();
+        if (i >= s.size() || depth > 200) return false;
+        const char c = s[i];
+        if (c == '{') {
+            ++i;
+            if (eat('}')) return true;
+            do {
+                if (!str() || !eat(':') || !value(depth + 1)) return false;
+            } while (eat(','));
+            return eat('}');
+        }
+        if (c == '[') {
+            ++i;
+            if (eat(']')) return true;
+            do {
+                if (!value(depth + 1)) return false;
+            } while (eat(','));
+            return eat(']');
+        }
+        if (c == '"') return str();
+        for (const char* lit : {"true", "false", "null"})
+            if (s.substr(i, std::strlen(lit)) == lit) {
+                i += std::strlen(lit);
+                return true;
+            }
+        const size_t b = i;
+        if (s[i] == '-') ++i;
+        while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || std::strchr(".eE+-", s[i]))) ++i;
+        return i > b && std::strtod(std::string(s.substr(b, i - b)).c_str(), nullptr) == std::strtod(std::string(s.substr(b, i - b)).c_str(), nullptr);
+    }
+    bool whole() {
+        if (!value()) return false;
+        ws();
+        return i == s.size();
+    }
+};
+
+size_t Occurrences(const std::string& text, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + what.size())) ++n;
+    return n;
+}
+} // namespace
+
+TEST("script: a dump of the database applies back to it with no change, comes out the same twice, and as JSON reads with every collection") {
+    auto db = LoadAll();
+    // As the editor and attribcli have it: a `class` statement with static values
+    // is for the game's classes only, which the lists name.
+    db->addClassList(ClassList::Load(test::DataPath("data/classes/prostreet_pc.txt")));
+    const std::string text = sc::Print(sc::Dump(*db));
+    CHECK(text == sc::Print(sc::Dump(*db)));
+    CHECK(text.find("# Every vault, class and collection of prostreet-vanilla, as Attribulina read them.") != std::string::npos);
+    CHECK(text.find("#   gameplay.lzc (") != std::string::npos);
+    CHECK_EQ(Occurrences(text, "\ncollection "), db->collectionCount());
+    CHECK_EQ(Occurrences(text, "\nclass "), db->classes().size());
+
+    auto clone = sc::CloneDatabase(*db);
+    const sc::ApplyReport back = sc::Apply(*clone, sc::Parse(text, "dump.amod"));
+    CHECK_OK(back);
+    CHECK_EQ(back.summary(), std::string("no changes"));
+    CHECK_EQ(back.warnings(), size_t(0));
+    for (size_t i = 0; i < db->packs().size(); ++i) CHECK(WritePack(*clone, *clone->packs()[i]) == WritePack(*db, *db->packs()[i]));
+
+    const std::string json = sc::DumpJson(*db);
+    JsonReader r{json};
+    CHECK(r.whole());
+    if (r.i != json.size()) std::fprintf(stderr, "        JSON stops at %zu: %.80s\n", r.i, json.c_str() + std::min(r.i, json.size()));
+    CHECK_EQ(Occurrences(json, "\n      \"class\": "), db->collectionCount());
+    CHECK(json.find("\"game\": \"prostreet_pc\"") != std::string::npos);
+    CHECK(json.find("{\"lua\": \"function h_") != std::string::npos); // handlers as their source
+    CHECK(json.find("\"name\": \"pvehicle\"") != std::string::npos);
+
+    // One class: its collections only, every vault still made first.
+    sc::DumpSettings one;
+    one.classes = {StringHash32("pvehicle")};
+    const std::string some = sc::Print(sc::Dump(*db, one));
+    CHECK_EQ(Occurrences(some, "\nclass "), size_t(1));
+    CHECK_EQ(Occurrences(some, "\ncollection "), db->findClass(StringHash32("pvehicle"))->collections.size());
+    CHECK(JsonReader{sc::DumpJson(*db, one)}.whole());
+}
+
+TEST("script: file \"...\" sets a handler's Lua from a source file, a compiled chunk or a packed blob, from the script's folder") {
+    namespace fs = std::filesystem;
+    auto db = LoadAll();
+    const uint32_t bytecode = StringHash32("bytecode");
+    // Two handlers whose Lua exports as source.
+    std::vector<std::pair<const Collection*, std::string>> handlers;
+    for (const Collection* c : db->findClass(StringHash32("gameplay"))->collections) {
+        if (handlers.size() == 2) break;
+        const Attribute* a = c->find(bytecode);
+        if (!a) continue;
+        const sc::Statement s = sc::ExportValue(*db, *c, bytecode);
+        if (s.body.size() == 1 && s.body[0].value && s.body[0].value->kind == sc::Value::Kind::Lua) handlers.push_back({c, s.body[0].value->text});
+    }
+    CHECK_EQ(handlers.size(), size_t(2));
+    if (handlers.size() != 2) return;
+    const Collection& h = *handlers[0].first;
+    const std::string name = db->names().format(h.key), source = handlers[0].second, other = handlers[1].second;
+    const Bytes packed = h.find(bytecode)->data.ptrAt(4)->data->bytes;
+
+    const fs::path dir = fs::temp_directory_path() / "attribulina_script_file";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "sub");
+    auto write = [](const fs::path& p, const std::string& text) { std::ofstream(p, std::ios::binary) << text; };
+    auto writeBytes = [](const fs::path& p, const Bytes& b) { std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size())); };
+    write(dir / "h.lua", "\xEF\xBB\xBF" + source); // saved with a byte order mark, as Notepad may
+    const lua::CompileResult chunk = lua::Compile(source, lua::Version::Lua50);
+    CHECK(chunk.ok());
+    writeBytes(dir / "h.luac", chunk.chunk);
+    writeBytes(dir / "h.bin", packed);
+    write(dir / "sub" / "other.lua", other);
+    writeBytes(dir / "h51.luac", lua::Compile(source, lua::Version::Lua51).chunk);
+    write(dir / "bad.lua", "function (\n");
+
+    auto apply = [&](Database& d, const std::string& value, const char* header = "attribulina 3\n") {
+        const std::string text = std::string(header) + "edit gameplay/\"" + name + "\" { bytecode = " + value + " }\n";
+        return sc::Apply(d, sc::Parse(text, "mod.amod", dir.string()));
+    };
+    // The handler's own Lua, in each form: nothing changes.
+    for (const char* f : {"file \"h.lua\"", "file \"h.luac\"", "file \"h.bin\"", "file \"sub/../h.lua\""}) {
+        auto clone = sc::CloneDatabase(*db);
+        const sc::ApplyReport r = apply(*clone, f);
+        CHECK_OK(r);
+        CHECK_EQ(r.summary(), std::string("no changes"));
+        CHECK_EQ(r.warnings(), size_t(0));
+    }
+    // Another handler's Lua goes in, with a warning: the game calls this one's function.
+    {
+        auto clone = sc::CloneDatabase(*db);
+        const sc::ApplyReport r = apply(*clone, "file \"sub\\\\other.lua\""); // a Windows path
+        CHECK_OK(r);
+        CHECK_EQ(r.warnings(), size_t(1));
+        CHECK(Messages(r).find("doesn't define " + HandlerFunction(*db, name) + ", the function the game calls for " + name) != std::string::npos);
+        const Collection* c = clone->findCollection(h.classKey, h.key);
+        CHECK(c && c->find(bytecode)->data.ptrAt(4)->data->bytes == CompressBest(lua::Compile(other, lua::Version::Lua50).chunk));
+    }
+    // What goes wrong says so.
+    struct Bad {
+        std::string value, message;
+    };
+    for (const Bad& b : {Bad{"file \"missing.lua\"", "file \"missing.lua\": can't read"}, Bad{"file \"bad.lua\"", "file \"bad.lua\": Lua: line 1"},
+                         Bad{"file \"h51.luac\"", "holds a Lua 5.1 chunk, and this blob takes Lua 5.0"}}) {
+        auto clone = sc::CloneDatabase(*db);
+        const sc::ApplyReport r = apply(*clone, b.value);
+        CHECK(!r.ok);
+        if (Messages(r).find(b.message) == std::string::npos) std::fprintf(stderr, "%s", Messages(r).c_str());
+        CHECK(Messages(r).find(b.message) != std::string::npos);
+    }
+    {
+        auto clone = sc::CloneDatabase(*db);
+        const sc::ApplyReport r = Run(*clone, "attribulina 3\nedit pvehicle/default { MODEL = file \"h.lua\" }\n");
+        CHECK(!r.ok);
+        CHECK(Messages(r).find("goes into a blob") != std::string::npos);
+        // A script with no folder (not saved) takes full paths only.
+        const sc::ApplyReport unsaved = Run(*clone, "attribulina 3\nedit gameplay/\"" + name + "\" { bytecode = file \"h.lua\" }\n");
+        CHECK(!unsaved.ok && Messages(unsaved).find("save it first, or give the full path") != std::string::npos);
+        const sc::ApplyReport full = Run(*clone, "attribulina 3\nedit gameplay/\"" + name + "\" { bytecode = file " + sc::Quote((dir / "h.lua").string()) + " }\n");
+        CHECK_OK(full);
+    }
+    // An included script's paths start from its own folder.
+    write(dir / "sub" / "inc.amod", "attribulina 3\nedit gameplay/\"" + name + "\" { bytecode = file \"../h.luac\" }\n");
+    {
+        auto clone = sc::CloneDatabase(*db);
+        sc::Script main = sc::Parse("attribulina 1\ninclude \"sub/inc.amod\"\n", "main.amod", dir.string());
+        const sc::ApplyReport r = sc::Apply(*clone, main);
+        CHECK_OK(r);
+        CHECK_EQ(r.summary(), std::string("no changes"));
+    }
+    // Format 3: printed so, and a script that says less is warned.
+    {
+        const sc::Script s = sc::Parse("attribulina 1\nedit gameplay/\"" + name + "\" { bytecode = file \"h.lua\" }\n", "mod.amod", dir.string());
+        CHECK(sc::Print(s).rfind("attribulina 3\n", 0) == 0);
+        CHECK(sc::Print(s).find("bytecode = file \"h.lua\"") != std::string::npos);
+        auto clone = sc::CloneDatabase(*db);
+        const sc::ApplyReport r = apply(*clone, "file \"h.lua\"", "attribulina 2\n");
+        CHECK_EQ(r.warnings(), size_t(1));
+        CHECK(Messages(r).find("uses format 3 values (file \"...\")") != std::string::npos);
+    }
+    fs::remove_all(dir);
 }

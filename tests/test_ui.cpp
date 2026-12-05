@@ -119,6 +119,37 @@ TEST("ui: save writes the pack back unchanged") {
     fs::remove_all(tmp);
 }
 
+TEST("ui: opening attributes.bin under another name opens that file alone, also on File > Reload") {
+    // The user's report: "attributes - russian.bin" also loaded the folder's
+    // attributes.bin, which showed in the Files tab.
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "attribulina_ui_renamed";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    fs::copy_file(fs::path(ProStreetDir()) / "ATTRIBUTES.BIN", tmp / "ATTRIBUTES.BIN");
+    fs::copy_file(fs::path(ProStreetDir()) / "ATTRIBUTES.BIN", tmp / "attributes - russian.bin");
+    const std::string russian = (tmp / "attributes - russian.bin").string();
+
+    platform::HeadlessImGui imgui;
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    CHECK(a.open(russian));
+    imgui.run(a, 2);
+    CHECK(a.database() && a.database()->packs().size() == 1);
+    CHECK(a.database() && a.database()->packs().front()->path == russian);
+    CHECK(a.reload());
+    imgui.run(a, 2);
+    CHECK(a.database() && a.database()->packs().size() == 1);
+    CHECK(a.database() && a.database()->packs().front()->path == russian);
+    CHECK_EQ(Errors(a), size_t(0));
+    for (const auto& l : a.log()) {
+        CHECK(l.level != app::LogLevel::Warning);
+        if (l.level == app::LogLevel::Warning) std::printf("        warning: %s\n", l.text.c_str());
+    }
+    fs::remove_all(tmp);
+}
+
 TEST("ui: Pro Street's console folders, Carbon's, Undercover's, Most Wanted's (its early demos too) and World's open "
      "without warnings, draw every class, and save unchanged") {
     namespace fs = std::filesystem;
@@ -7233,5 +7264,120 @@ TEST("ui: code editors copy with LF line ends, or CRLF when Edit > Copy Code wit
         CHECK(app::CodeEditor::copyCrLf()); // read back
     }
     app::CodeEditor::setCopyCrLf(false);
+    fs::remove_all(dir);
+}
+
+TEST("ui: File > Dump Database as Mod Script and as JSON write the whole database to the file picked") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "attribulina_ui_dump";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    test::UiProbe& probe = test::UiProbe::get();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(ProStreetDir() + "/ATTRIBUTES.BIN"));
+    imgui.run(a, 2);
+    for (const char* item : {"Dump Database as Mod Script...", "Dump Database as JSON..."}) {
+        host.nextSaveFile = (dir / "dump").string(); // the extension comes with the item
+        ClickItem(imgui, a, probe.find("File"));
+        imgui.run(a, 1);
+        ClickItem(imgui, a, probe.find(item));
+        imgui.run(a, 2);
+    }
+    std::ifstream amod(dir / "dump.amod", std::ios::binary), json(dir / "dump.json", std::ios::binary);
+    std::string first, second;
+    std::getline(amod, first);
+    std::getline(json, second);
+    CHECK(first.rfind("attribulina ", 0) == 0);
+    CHECK_EQ(second, std::string("{"));
+    size_t wrote = 0;
+    for (const auto& l : a.log()) wrote += l.text.rfind("Wrote ", 0) == 0 && l.text.find(" collections to ") != std::string::npos;
+    CHECK_EQ(wrote, size_t(2));
+    CHECK_EQ(Errors(a), size_t(0));
+    fs::remove_all(dir);
+}
+
+TEST("ui: state graph builder: Import Lua puts a Lua file, a compiled chunk or packed bytecode into the handler's editor") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "attribulina_ui_import_lua";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    test::UiProbe& probe = test::UiProbe::get();
+    probe.conflicts.clear();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(ProStreetDir()));
+    Database* db = a.database();
+    const uint32_t gp = StringHash32("gameplay");
+    Collection* h = db->findCollection(gp, StringHash32("basicrace/stategraph_basicrace_racing_handler_notifyescaped"));
+    Collection* other = db->findCollection(gp, StringHash32("basicrace/stategraph_basicrace_racing_handler_triggerenter"));
+    CHECK(h && other);
+    if (!h || !other) return;
+    const Bytes original = HandlerChunk(*h);
+    const std::string source = lua::Decompile(original).source;
+    auto writeBytes = [](const fs::path& p, const Bytes& b) { std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size())); };
+    {
+        std::string edited = source;
+        const size_t at = edited.find("\"abandoned\"");
+        CHECK(at != std::string::npos);
+        edited.replace(at, 11, "\"done\"");
+        std::ofstream(dir / "edited.lua", std::ios::binary) << edited;
+    }
+    writeBytes(dir / "packed.bin", h->find(StringHash32("bytecode"))->data.ptrAt(4)->data->bytes);
+    writeBytes(dir / "other.luac", HandlerChunk(*other));
+    writeBytes(dir / "lua51.luac", lua::Compile(source, lua::Version::Lua51).chunk);
+    writeBytes(dir / "broken.luac", Bytes{0x1B, 'L', 'u', 'a', 0x50, 0x01, 0x04});
+
+    a.openStateGraphBuilder(h);
+    imgui.run(a, 3);
+    auto import = [&](const char* file) {
+        host.nextOpenFile = (dir / file).string();
+        const test::ProbeItem* button = probe.find("Import Lua...");
+        CHECK(button);
+        ClickItem(imgui, a, button);
+        imgui.run(a, 2);
+    };
+
+    // Source: as it is, then Compile & Save puts it in.
+    import("edited.lua");
+    CHECK(a.sequenceSource().find("\"done\"") != std::string::npos);
+    CHECK(a.sequenceStatus() == "Imported edited.lua. Compile & Save puts it into the handler.");
+    CHECK(HandlerChunk(*h) == original); // nothing changed yet
+    CHECK(a.compileHandler());
+    CHECK(lua::Decompile(HandlerChunk(*h)).source.find("\"done\"") != std::string::npos);
+
+    // Packed bytecode, decompiled: the handler's Lua as it was.
+    import("packed.bin");
+    CHECK(a.sequenceSource() == source);
+    CHECK(a.sequenceStatus().rfind("Imported packed.bin (packed bytecode), decompiled; it compiles back to the same bytecode.", 0) == 0);
+    CHECK(a.compileHandler());
+    CHECK(HandlerChunk(*h) == original);
+
+    // Another handler's chunk: its function isn't this handler's.
+    import("other.luac");
+    CHECK(a.sequenceStatus().find("(a compiled chunk)") != std::string::npos);
+    CHECK(a.sequenceStatus().find("It doesn't define " + HandlerFunction(*db, "basicrace/stategraph_basicrace_racing_handler_notifyescaped")) != std::string::npos);
+    CHECK(!a.compileHandler());
+
+    // What can't go in says why, and the editor keeps its text.
+    const std::string before = a.sequenceSource();
+    import("lua51.luac");
+    CHECK(a.sequenceStatus() == "Could not import lua51.luac: it holds a Lua 5.1 chunk, and this handler takes Lua 5.0.");
+    import("broken.luac");
+    CHECK(a.sequenceStatus().rfind("Could not import broken.luac: ", 0) == 0);
+    CHECK(a.sequenceSource() == before);
+
+    for (const auto& c : probe.conflicts) std::printf("        ID conflict: %s\n", c.c_str());
+    CHECK(probe.conflicts.empty());
     fs::remove_all(dir);
 }

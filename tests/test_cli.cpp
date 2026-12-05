@@ -569,3 +569,44 @@ TEST("cli: apply traces each mod and warns when one changes what a listed mod ch
     CHECK(attrib::ReadFile((global / "GlobalMemoryFile.bin").string()) == memory);
     fs::remove_all(root);
 }
+
+TEST("cli: dump writes the whole database as a mod script or as JSON, or some classes of it") {
+    const std::string attrs = test::DataPath("attrib/databases/pc/prostreet-vanilla/ATTRIBUTES.BIN");
+    if (!fs::exists(attrs)) return;
+    const fs::path tmp = fs::temp_directory_path() / "attribulina_cli_dump";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    Cli run(tmp);
+    auto count = [](const std::string& text, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) ++n;
+        return n;
+    };
+
+    CHECK_EQ(run({"dump", attrs, "-o", (tmp / "all.amod").string()}), 0);
+    const std::string all = ReadText(tmp / "all.amod");
+    CHECK(all.rfind("attribulina ", 0) == 0);
+    CHECK(all.find("\ngame prostreet_pc\n") != std::string::npos);
+    CHECK(all.find("\nclass pvehicle ") != std::string::npos);
+    CHECK(all.find("\ncollection pvehicle/default under root") != std::string::npos);
+    // Applied to the database it came from, nothing changes.
+    CHECK_EQ(run({"apply", attrs, (tmp / "all.amod").string(), "--dry-run", "--no-mod-list"}), 0);
+    CHECK(run.out.find("no changes") != std::string::npos);
+    if (run.out.find("no changes") == std::string::npos) std::printf("        %s\n%s\n", run.out.c_str(), run.err.c_str());
+
+    CHECK_EQ(run({"dump", attrs, "--class", "pvehicle"}), 0);
+    CHECK_EQ(count(run.out, "\nclass "), size_t(1));
+    CHECK(count(run.out, "\ncollection pvehicle/") > 10);
+    CHECK_EQ(count(run.out, "\ncollection "), count(run.out, "\ncollection pvehicle/"));
+
+    CHECK_EQ(run({"dump", attrs, "-o", (tmp / "all.json").string()}), 0);
+    const std::string json = ReadText(tmp / "all.json");
+    CHECK(json.rfind("{\n  \"format\": \"attribulina dump\",\n  \"version\": 1,\n  \"game\": \"prostreet_pc\"", 0) == 0);
+    CHECK_EQ(run({"dump", attrs, "--json", "--class", "pvehicle"}), 0);
+    CHECK(run.out.rfind("{\n", 0) == 0);
+    CHECK(run.out.find("\"class\": \"pvehicle\"") != std::string::npos);
+
+    CHECK(run({"dump", attrs, "--class", "no_such_class"}) != 0);
+    CHECK(run.err.find("no class no_such_class") != std::string::npos);
+    fs::remove_all(tmp);
+}

@@ -256,6 +256,29 @@ namespace attrib
 	// Stores a compiled chunk as the handler's bytecode, packed the way the game's
 	// LZCompress does (Compression.h, CompressBest).
 	void SetHandlerChunk(Database& db, Collection& handler, ByteSpan chunk);
+
+	// What a file holds for a handler's bytecode (a mod script's file "...", the
+	// State Graph Builder's Import Lua): a packed blob (an LZHeader block, as
+	// the game stores bytecode) holding a compiled chunk, a compiled chunk, or
+	// else Lua source. Chunks are in the game's format: Lua 5.0 or 5.1 with
+	// 4-byte float numbers, as the game's compiler and Attribulina write them.
+	struct LuaFile
+	{
+		enum class Kind : uint8_t
+		{
+			Source,
+			Chunk,
+			Packed,
+		} kind = Kind::Source;
+		std::string source; // Source: the text, a UTF-8 byte order mark dropped
+		Bytes chunk;        // Chunk, and Packed unpacked
+		lua::Version version = lua::Version::Lua50; // Chunk and Packed
+	};
+	// Throws FormatError saying what's wrong: an empty file, a packed block
+	// that doesn't unpack or doesn't hold a chunk in the game's format, a chunk
+	// in another format (stock luac's 8-byte numbers).
+	LuaFile ReadLuaFile(ByteSpan data);
+	const char* LuaVersionName(lua::Version v); // "Lua 5.0", "Lua 5.1"
 	// Sets the handler's transitionlist (GCollectionKey[]) to `states`; an empty
 	// list removes the handler's own value.
 	void SetHandlerTransitions(Database& db, Collection& handler, const std::vector<uint32_t>& states);

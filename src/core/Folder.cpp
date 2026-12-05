@@ -2,6 +2,7 @@
 
 #include "Bytes.h"
 #include "Compression.h"
+#include "Database.h"
 #include "Pack.h"
 #include "VaultLib.h"
 
@@ -54,21 +55,48 @@ namespace attrib
 		return std::nullopt;
 	}
 
+	namespace
+	{
+		struct PackProbe
+		{
+			bool pack = false;     // LooksLikePack
+			bool database = false; // HoldsDatabase
+		};
+
+		// The file read once: is it a pack, and does it hold a database?
+		PackProbe Probe(const std::string& path, bool database)
+		{
+			PackProbe out;
+			try
+			{
+				const Bytes b = ReadFile(path);
+				if (b.size() < 4) return out;
+				if (IsPackData(b))
+				{
+					out.pack = true;
+					if (database) out.database = DescribePack(b).hasDatabase;
+					return out;
+				}
+				if (!ParseLzHeader(b)) return out;
+				const Bytes u = Decompress(b);
+				out.pack = u.size() >= 4 && std::memcmp(u.data(), "VPAK", 4) == 0;
+				if (out.pack && database) out.database = DescribePack(u).hasDatabase;
+			}
+			catch (const std::exception&)
+			{
+			}
+			return out;
+		}
+	} // namespace
+
 	bool LooksLikePack(const std::string& path)
 	{
-		try
-		{
-			const Bytes b = ReadFile(path);
-			if (b.size() < 4) return false;
-			if (IsPackData(b)) return true;
-			if (!ParseLzHeader(b)) return false;
-			const Bytes u = Decompress(b);
-			return u.size() >= 4 && std::memcmp(u.data(), "VPAK", 4) == 0;
-		}
-		catch (const std::exception&)
-		{
-			return false;
-		}
+		return Probe(path, false).pack;
+	}
+
+	bool HoldsDatabase(const std::string& path)
+	{
+		return Probe(path, true).database;
 	}
 
 	std::vector<FolderFile> FolderPacks(const std::string& dir)
@@ -97,9 +125,17 @@ namespace attrib
 					continue;
 				}
 			}
-			if (!LooksLikePack(ToUtf8(f)))
+			const PackProbe probe = Probe(ToUtf8(f), true);
+			if (!probe.pack)
 			{
 				out.push_back({ ToUtf8(f), "not an attribute pack", {} });
+				continue;
+			}
+			// attributes.bin under another name (a translation, a backup): a
+			// database of its own, which the folder's attributes.bin isn't.
+			if (probe.database)
+			{
+				out.push_back({ ToUtf8(f), "a database file of its own, like attributes.bin (open it alone to edit it)", {} });
 				continue;
 			}
 			out.push_back({ ToUtf8(f), {}, {} });
@@ -148,7 +184,13 @@ namespace attrib
 	{
 		const fs::path dir = FromUtf8(pack).parent_path();
 		const std::string d = ToUtf8(dir.empty() ? fs::path(".") : dir);
-		if (auto attrs = FindFileNoCase(d, "attributes.bin")) return attrs;
+		if (auto attrs = FindFileNoCase(d, "attributes.bin"))
+		{
+			// attributes.bin under another name defines its own classes.
+			std::error_code ec;
+			if (!fs::equivalent(FromUtf8(*attrs), FromUtf8(pack), ec) && HoldsDatabase(pack)) return pack;
+			return attrs;
+		}
 		if (Lower(ToUtf8(dir.filename())) == kEventVaults && dir.has_parent_path())
 			return FindFileNoCase(ToUtf8(dir.parent_path()), "attributes.bin");
 		return std::nullopt;
