@@ -60,6 +60,9 @@ namespace app
 		// The gameplay class as folders and templates, with references resolved
 		// (View > Gameplay View).
 		bool gameplayView = true;
+		// The Classes tree gives each collection with collections under it their
+		// number, counted as a class's is (View > Show Counts Under Collections).
+		bool countUnder = false;
 	};
 
 	// True on the frame Enter activates the item `id` (keyboard navigation).
@@ -115,6 +118,17 @@ namespace app
 		// and platform they are from (or any, with detection off): the "Game and
 		// Platform" prompt asks first.
 		bool open(const std::string& path);
+		// File > Reload: the folders and files opened read again from disk, as the
+		// same game and platform, as opening them again does (a pack since
+		// unloaded stays out). Tabs and the State Graph Builder stay on their
+		// collections by key, and the trees as they were. Unsaved changes are
+		// lost (the menu asks first) and the undo history starts again. When no
+		// file reads, the database stays as it was, and this returns false.
+		bool reload();
+		// File > Run nfsms Script in NFS-VltEd Mode / in OGVI Mode: a script file
+		// into the nfsms window, run whole in that mode as a mod (traced, listed).
+		// The mode becomes the window's (NFS-VltEd compatible on or off).
+		void runNfsmsFile(bool vltEd);
 		void requestOpenFolderDialog();
 		void requestOpenFileDialog();
 		// Why `path` can't join the open database: another folder, another
@@ -577,6 +591,18 @@ namespace app
 		{
 			nfsmsVltEd_ = on;
 		}
+		// How the nfsms recorder writes a copy, a duplicate or a paste of this
+		// window's collections (Edit > Record Copies as copy_node, NfsmsCopyNode in
+		// the ini): off (the default), add_node and each value; on, copy_node and
+		// the values the copy doesn't take from its source (nfsms::CopiesAsCopyNodes).
+		bool nfsmsCopyNode() const
+		{
+			return nfsmsCopyNode_;
+		}
+		void setNfsmsCopyNode(bool on)
+		{
+			nfsmsCopyNode_ = on;
+		}
 		// A script the window's script includes, in a tab of its own (opened from
 		// a message, or by itself when a run fails in it). Runs read the tab's
 		// text, saved or not. Null when it isn't open.
@@ -954,7 +980,7 @@ namespace app
 		// Deferred actions so menus/context menus can open modals.
 		enum class Pending
 		{
-			None, NewChild, Rename, Delete, ConfirmClose, ConfirmCloseAll, ConfirmReplace, About,
+			None, NewChild, Rename, Delete, ConfirmClose, ConfirmCloseAll, ConfirmReload, ConfirmReplace, About,
 			GameplayNew, GameplayDuplicate, GameplayDelete, NewState, NewHandler, DeleteHandler, MoveToVault,
 			ApplyScript, ExportChanges, ExportFields, NfsmsSetup, ChooseTarget, DeleteClass,
 			NewVault, RenameVault, DeleteVault, NewEventVault, UnloadPack, UninstallMod, ForgetMod, ModConflicts
@@ -1061,6 +1087,9 @@ namespace app
 		attrib::Detection targetDetection_;  // what the prompt's files say
 		attrib::Target targetChoice_;        // what the prompt has chosen
 		std::vector<std::string> queuedOpens_; // files dropped while it asks
+		// What load() opened (folders and files), and packs unloaded since, for Reload.
+		std::vector<std::string> openedPaths_;
+		std::set<std::string> unloadedPaths_;
 
 		// Search panel.
 		bool showSearch_ = false, focusSearch_ = false, bringSearch_ = false;
@@ -1143,6 +1172,7 @@ namespace app
 		// Off (NFS-VltEd's way): line by line on the open database.
 		bool nfsmsStrict_ = false;
 		bool nfsmsVltEd_ = false; // NFS-VltEd mode, else OGVI mode (NfsmsVltEd in the ini)
+		bool nfsmsCopyNode_ = false; // the recorder writes copies as copy_node (NfsmsCopyNode in the ini)
 		std::unique_ptr<attrib::nfsms::Script> pendingNfsms_;
 		attrib::nfsms::Choices nfsmsChoices_;
 		std::string nfsmsChoicesFor_; // the script nfsmsChoices_ were made for
@@ -1212,6 +1242,10 @@ namespace app
 		std::set<uint64_t> recordDirty_;
 		bool recordStructure_ = false;
 		int recordSuppress_ = 0;
+		// Copies made since the last flush, each with the collection it was copied
+		// from (class << 32 | key, both), for nfsmsCopyNode_.
+		std::map<uint64_t, uint64_t> recordCopies_;
+		void noteCopy(const attrib::Collection& from, const attrib::Collection& copy);
 
 		// Caches rebuilt when modelVersion_ changes.
 		uint64_t modelVersion_ = 0, cacheVersion_ = ~0ull;
@@ -1227,6 +1261,7 @@ namespace app
 		std::vector<attrib::ClassDef*> sortedClasses_;
 		std::unordered_map<const attrib::ClassDef*, std::vector<attrib::Collection*>> sortedRoots_;
 		std::unordered_map<const attrib::Collection*, std::vector<attrib::Collection*>> sortedChildren_;
+		std::unordered_map<const attrib::Collection*, size_t> underCount_; // collections under each one with children
 		std::unordered_map<const attrib::ClassDef*, std::vector<const attrib::FieldDef*>> sortedFields_;
 		std::unique_ptr<attrib::GameplayModel> gameplay_;
 		// car_paint_swatch/swatch's colours (Paint.h), read again with the caches

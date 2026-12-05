@@ -5565,6 +5565,227 @@ TEST("ui: changes made in the editor are recorded as nfsms and as a mod script")
     CHECK_EQ(a.nfsmsText(), before);
 }
 
+TEST("ui: View > Show Counts Under Collections gives each collection in the Classes tree the number under it, as its class has") {
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    test::UiProbe& probe = test::UiProbe::get();
+    probe.conflicts.clear();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(ProStreetDir() + "/ATTRIBUTES.BIN"));
+    Database* db = a.database();
+    imgui.run(a, 2);
+    // A car three levels down: default, cars, racers, muscle.
+    Collection* car = db->findCollection(StringHash32("pvehicle"), StringHash32("camaro"));
+    CHECK(car && car->parent);
+    if (!car) return;
+    a.select(car, true);
+    imgui.run(a, 3);
+    std::function<size_t(const Collection*)> under = [&](const Collection* c) {
+        size_t n = 0;
+        for (const Collection* ch : c->children) n += 1 + under(ch);
+        return n;
+    };
+    auto label = [&](const Collection* c) { return db->names().format(c->key) + "  (" + std::to_string(under(c)) + ")"; };
+    // Off by default: names alone.
+    CHECK(!a.viewOptions().countUnder);
+    CHECK(probe.find("muscle", "##classes"));
+    CHECK(!probe.find(label(car->parent), "##classes"));
+    ClickItem(imgui, a, probe.find("View"));
+    imgui.run(a, 1);
+    ClickItem(imgui, a, probe.find("Show Counts Under Collections"));
+    imgui.run(a, 2);
+    CHECK(a.viewOptions().countUnder);
+    for (const Collection* c = car->parent; c; c = c->parent) {
+        if (!probe.find(label(c), "##classes")) std::printf("        not drawn: %s\n", label(c).c_str());
+        CHECK(probe.find(label(c), "##classes"));
+    }
+    CHECK_EQ(label(car->parent), std::string("muscle  (20)"));
+    // A leaf has no number.
+    CHECK(probe.find("camaro", "##classes"));
+    // A copy beside it counts at once.
+    CHECK(a.duplicate(car));
+    imgui.run(a, 2);
+    CHECK(probe.find("muscle  (21)", "##classes"));
+    CHECK(probe.conflicts.empty());
+}
+
+TEST("ui: File > Run nfsms Script in NFS-VltEd Mode and in OGVI Mode run the script in that mode, which the nfsms window keeps") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "attribulina_run_modes_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        std::ofstream((dir / "five.nfsms").string()) << "update_field audio_revlimiter default total_frames_short 5\n";
+        std::ofstream((dir / "six.nfsms").string()) << "update_field audio_revlimiter default total_frames_short 6\n";
+    }
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    test::UiProbe& probe = test::UiProbe::get();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    a.trackMods() = false; // a run from the File menu is a mod: not listed here
+    CHECK(a.open(ProStreetDir() + "/ATTRIBUTES.BIN"));
+    imgui.run(a, 2);
+    auto shortFrames = [&]() {
+        const Collection* rev = a.database()->findCollection(StringHash32("audio_revlimiter"), StringHash32("default"));
+        return load32(rev->find(StringHash32("total_frames_short"))->data.bytes.data(), Endian::Little);
+    };
+    struct Run {
+        const char* item;
+        const char* file;
+        bool vltEd;
+        uint32_t value;
+    };
+    a.setNfsmsVltEd(true);
+    for (const Run& r : {Run{"Run nfsms Script in OGVI Mode...", "five.nfsms", false, 5}, Run{"Run nfsms Script in NFS-VltEd Mode...", "six.nfsms", true, 6}}) {
+        host.nextOpenFile = (dir / r.file).string();
+        ClickItem(imgui, a, probe.find("File"));
+        imgui.run(a, 1);
+        ClickItem(imgui, a, probe.find(r.item));
+        imgui.run(a, 2);
+        CHECK_EQ(a.nfsmsVltEd(), r.vltEd);
+        CHECK_EQ(shortFrames(), r.value);
+        CHECK(a.nfsmsStatus().rfind("Ran the script", 0) == 0);
+    }
+    // Cancelled, the mode stays.
+    host.nextOpenFile.reset();
+    ClickItem(imgui, a, probe.find("File"));
+    imgui.run(a, 1);
+    ClickItem(imgui, a, probe.find("Run nfsms Script in OGVI Mode..."));
+    imgui.run(a, 2);
+    CHECK(a.nfsmsVltEd());
+    fs::remove_all(dir);
+}
+
+TEST("ui: File > Reload reads the files again from disk, keeps the tabs on their collections and leaves unloaded packs out") {
+    namespace fs = std::filesystem;
+    namespace sc = attrib::script;
+    const fs::path dir = fs::temp_directory_path() / "attribulina_reload_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    for (const char* f : {"ATTRIBUTES.BIN", "cars_vault.BIN", "FE_ATTRIB.BIN"}) fs::copy_file(fs::path(ProStreetDir()) / f, dir / f);
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    test::UiProbe& probe = test::UiProbe::get();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(dir.string()));
+    imgui.run(a, 2);
+    const uint32_t revKey = StringHash32("audio_revlimiter"), defKey = StringHash32("default");
+    auto rev = [&]() { return a.database()->findCollection(revKey, defKey); };
+    auto value = [&](const char* field) { return load32(rev()->find(StringHash32(field))->data.bytes.data(), Endian::Little); };
+    a.select(rev(), true);
+    imgui.run(a, 1);
+    const uint32_t shortWas = value("total_frames_short");
+    // Changed outside: another program saves attributes.bin.
+    {
+        auto other = sc::CloneDatabase(*a.database());
+        CHECK(sc::Apply(*other, sc::Parse("attribulina 1\nedit audio_revlimiter/default { total_frames_long = 77 }\n")).ok);
+        for (const auto& pk : other->packs())
+            if (fs::path(pk->path).filename() == "ATTRIBUTES.BIN") WriteFile((dir / "ATTRIBUTES.BIN").string(), WritePack(*other, *pk));
+    }
+    // An edit here, not saved.
+    store32(rev()->find(StringHash32("total_frames_short"))->data.bytes.data(), shortWas + 1, Endian::Little);
+    a.markDirty(rev());
+    imgui.run(a, 2);
+    CHECK(a.hasUnsavedChanges());
+    const Database* before = a.database();
+    // File > Reload asks first; Discard drops the edit and reads the files.
+    ClickItem(imgui, a, probe.find("File"));
+    imgui.run(a, 1);
+    ClickItem(imgui, a, probe.find("Reload"));
+    imgui.run(a, 2);
+    CHECK(probe.find("Discard"));
+    ClickItem(imgui, a, probe.find("Discard"));
+    imgui.run(a, 2);
+    CHECK(a.database() != before);
+    CHECK_EQ(a.database()->packs().size(), size_t(3));
+    CHECK_EQ(value("total_frames_long"), 77u);
+    CHECK_EQ(value("total_frames_short"), shortWas);
+    CHECK(!a.hasUnsavedChanges());
+    CHECK_EQ(a.tabs().size(), size_t(1));
+    CHECK(a.tabs()[0].collection == rev());
+    CHECK(a.selection() == rev());
+    CHECK_EQ(Errors(a), size_t(0));
+    // A pack unloaded stays out, and Save All doesn't take it for a deleted file.
+    LoadedPack* fe = nullptr;
+    for (const auto& pk : a.database()->packs())
+        if (fs::path(pk->path).filename() == "FE_ATTRIB.BIN") fe = pk.get();
+    CHECK(fe && a.unloadPack(*fe));
+    CHECK(a.reload());
+    imgui.run(a, 1);
+    CHECK_EQ(a.database()->packs().size(), size_t(2));
+    CHECK(a.removedFiles().empty());
+    CHECK(!a.hasUnsavedChanges());
+    // A database file that no longer reads: what is open stays, edits and all.
+    store32(rev()->find(StringHash32("total_frames_short"))->data.bytes.data(), shortWas + 2, Endian::Little);
+    a.markDirty(rev());
+    imgui.run(a, 2);
+    WriteFile((dir / "ATTRIBUTES.BIN").string(), Bytes(64, 0));
+    const Database* kept = a.database();
+    CHECK(!a.reload());
+    imgui.run(a, 1);
+    CHECK(a.database() == kept);
+    CHECK_EQ(value("total_frames_short"), shortWas + 2);
+    CHECK(a.hasUnsavedChanges());
+    CHECK(a.tabs().size() == 1 && a.tabs()[0].collection == rev());
+    fs::remove_all(dir);
+}
+
+TEST("ui: with Edit > Record Copies as copy_node, the nfsms recorder writes a duplicate as copy_node; off, as add_node and its values") {
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    test::UiProbe& probe = test::UiProbe::get();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(ProStreetDir() + "/cars_vault.BIN"));
+    Database* db = a.database();
+    a.setRecording(false, true);
+    imgui.run(a, 2);
+    Collection* car = nullptr;
+    for (Collection* c : db->findClass(StringHash32("pvehicle"))->collections)
+        if (c->parent && c->children.empty() && db->names().find(c->key) && c->attributes.size() > 8 && !car) car = c;
+    CHECK(car);
+    if (!car) return;
+    const std::string carName = db->names().format(car->key), parentName = db->names().format(car->parent->key);
+    // Off (the default): add_node, then the values.
+    CHECK(!a.nfsmsCopyNode());
+    Collection* first = a.duplicate(car);
+    imgui.run(a, 1);
+    CHECK(first);
+    if (!first) return;
+    const std::string firstName = db->names().format(first->key);
+    CHECK(a.nfsmsText().rfind("add_node pvehicle " + parentName + " " + firstName + "\n", 0) == 0);
+    CHECK(a.nfsmsText().find("update_field pvehicle " + firstName + " ") != std::string::npos);
+    // The Edit menu's switch: copy_node, and nothing the copy takes from its source.
+    ClickItem(imgui, a, probe.find("Edit"));
+    imgui.run(a, 1);
+    ClickItem(imgui, a, probe.find("Record Copies as copy_node"));
+    imgui.run(a, 2);
+    CHECK(a.nfsmsCopyNode());
+    const std::string before = a.nfsmsText();
+    Collection* second = a.duplicate(car);
+    imgui.run(a, 1);
+    CHECK(second);
+    if (!second) return;
+    const std::string secondName = db->names().format(second->key);
+    CHECK_EQ(a.nfsmsText().substr(before.size()), "copy_node pvehicle " + carName + " " + parentName + " " + secondName + "\n");
+    a.setNfsmsCopyNode(false);
+}
+
 TEST("ui: a value typed in one collection stays there when another collection of its class is selected, and only it is recorded") {
     // ImGui hands a box's last text to the next box with its id when the box
     // loses the keyboard, and the inspector's boxes go by field: the same
@@ -6687,7 +6908,7 @@ TEST("ui: installed mods: the folder's list opens with it; File > Apply Script a
     // An nfsms script from a file, named by its # amod block.
     host.nextOpenFile = (root / "long.nfsms").string();
     ClickItem(imgui, a, probe.find("File"));
-    ClickItem(imgui, a, probe.find("Run nfsms Script..."));
+    ClickItem(imgui, a, probe.find("Run nfsms Script in NFS-VltEd Mode..."));
     imgui.run(a, 2);
     CHECK_EQ(a.pendingList().add.size(), size_t(2));
     if (a.pendingList().add.size() == 2) {

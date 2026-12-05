@@ -5,6 +5,7 @@
 
 #include <cmath>
 
+#include "core/Clip.h"
 #include "core/Curve.h"
 #include "core/Edit.h"
 #include "core/Folder.h"
@@ -2179,4 +2180,121 @@ TEST("nfsms: changes written as nfsms in OGVI mode read back in OGVI mode to the
     const sc::Script left = sc::Diff(*again, *db);
     if (Changes(left)) std::fprintf(stderr, "%s", sc::Print(left).substr(0, 2000).c_str());
     CHECK_EQ(Changes(left), size_t(0));
+}
+
+TEST("nfsms: the recorder's copy_node form writes a copy as copy_node and only what its source doesn't give it, in both modes") {
+    // As the change recorder sees a Duplicate: the structure's statements from
+    // the diff, and the copy with the collection it was copied from.
+    auto base = Load(true);
+    const KeyNames& names = base->names();
+    auto record = [&](Database& db, const Collection& from, const Collection& copy, bool vltEd) {
+        sc::DiffSettings ds;
+        ds.values = false;
+        std::vector<sc::Statement> out;
+        for (sc::Statement& s : sc::Diff(*base, db, ds).statements)
+            if (s.kind != sc::Statement::Kind::Header && s.kind != sc::Statement::Kind::Meta && s.kind != sc::Statement::Kind::Comment)
+                out.push_back(std::move(s));
+        const std::map<uint64_t, uint64_t> copies{
+            {(uint64_t(copy.classKey) << 32) | copy.key, (uint64_t(from.classKey) << 32) | from.key}};
+        std::string text;
+        for (const std::string& l : ns::FromStatements(db, ns::CopiesAsCopyNodes(*base, db, out, copies, vltEd), TableFor(db).get(), vltEd, base.get()))
+            text += l + "\n";
+        return text;
+    };
+    // The lines make the same copy on the database as it was.
+    auto runsAlike = [&](const std::string& text, const Database& db, const Collection& copy, bool vltEd) {
+        auto fresh = sc::CloneDatabase(*base);
+        ns::RunSettings st;
+        st.vltEd = vltEd;
+        const sc::ApplyReport r = Run(*fresh, text, st);
+        CHECK_RUN(r);
+        const Collection* again = fresh->findCollection(copy.classKey, copy.key);
+        CHECK(again);
+        if (!again) return;
+        const sc::Statement left = sc::DiffValues(db, copy, *fresh, *again, false);
+        if (!left.body.empty()) std::fprintf(stderr, "%s", sc::Print(sc::NewScript(*fresh, {left})).c_str());
+        CHECK(left.body.empty());
+        CHECK_EQ(again->parentKey, copy.parentKey);
+        CHECK(again->vault && copy.vault && again->vault->name == copy.vault->name);
+    };
+    // A copy as the editor makes one: its CollectionName is its own name.
+    auto copyOf = [&](Database& db, Collection& from, Vault& vault) -> Collection& {
+        const Clip clip = CopyCollections(db, {&from}, false);
+        const PasteResult made = PasteClip(db, clip, *from.cls, from.parent, vault);
+        for (const std::string& n : made.newNames) db.names().add(n);
+        Collection& copy = *made.created.front();
+        SetCollectionNameField(db, copy);
+        return copy;
+    };
+
+    // A car with values of its own and a parent, CollectionName in its layout.
+    const ClassDef& pv = *base->findClass(StringHash32("pvehicle"));
+    const Collection* car = nullptr;
+    for (const Collection* c : pv.collections)
+        if (c->parent && c->children.empty() && names.find(c->key) && c->attributes.size() > 8 && !car) car = c;
+    CHECK(car);
+    if (!car) return;
+    const std::string carName = names.format(car->key), parentName = names.format(car->parent->key);
+    for (bool vltEd : {false, true}) {
+        auto db = sc::CloneDatabase(*base);
+        Collection& from = *db->findCollection(pv.key, car->key);
+        Collection& copy = copyOf(*db, from, *from.vault);
+        const std::string copyName = db->names().format(copy.key);
+        CHECK_EQ(record(*db, from, copy, vltEd), "copy_node pvehicle " + carName + " " + parentName + " " + copyName + "\n");
+        runsAlike(record(*db, from, copy, vltEd), *db, copy, vltEd);
+        // A value it doesn't take from its source comes after.
+        CHECK(sc::Apply(*db, sc::Parse("attribulina 1\nedit pvehicle/" + copyName + " { HornType = 2 }\n")).ok);
+        const std::string changed = record(*db, from, copy, vltEd);
+        CHECK(changed.rfind("copy_node pvehicle " + carName + " " + parentName + " " + copyName + "\n", 0) == 0);
+        CHECK(changed.find("update_field pvehicle " + copyName + " HornType 2\n") != std::string::npos);
+        CHECK(changed.find("CollectionName") == std::string::npos);
+        runsAlike(changed, *db, copy, vltEd);
+    }
+
+    // Outside its source's vault: change_vault after it. NFS-VltEd moves only
+    // gameplay nodes, so another class's copy stays add_node there.
+    for (bool vltEd : {false, true}) {
+        auto db = sc::CloneDatabase(*base);
+        Collection& from = *db->findCollection(pv.key, car->key);
+        Vault* other = nullptr;
+        for (const auto& pk : db->packs())
+            for (const auto& v : pk->vaults)
+                if (v.get() != from.vault && !v->isDatabase && !other) other = v.get();
+        CHECK(other);
+        if (!other) continue;
+        Collection& copy = copyOf(*db, from, *other);
+        const std::string text = record(*db, from, copy, vltEd), copyName = db->names().format(copy.key);
+        if (vltEd) {
+            // Neither form can say it there: add_node puts it in its parent's vault.
+            CHECK(text.rfind("add_node pvehicle " + parentName + " " + copyName + "\n", 0) == 0);
+            continue;
+        }
+        CHECK_EQ(text, "copy_node pvehicle " + carName + " " + parentName + " " + copyName + "\nchange_vault pvehicle " + copyName + " " +
+                           other->name + "\n");
+        runsAlike(text, *db, copy, vltEd);
+    }
+    const ClassDef& gp = *base->findClass(StringHash32("gameplay"));
+    const Collection* element = nullptr;
+    const Vault* elsewhere = nullptr;
+    for (const Collection* c : gp.collections)
+        if (c->parent && c->children.empty() && names.find(c->key) && c->vault && !element) element = c;
+    CHECK(element);
+    if (!element) return;
+    for (const Collection* c : gp.collections)
+        if (c->vault && c->vault != element->vault && c->vault->pack == element->vault->pack && !c->vault->isDatabase && !elsewhere) elsewhere = c->vault;
+    CHECK(elsewhere);
+    if (!elsewhere) return;
+    for (bool vltEd : {false, true}) {
+        auto db = sc::CloneDatabase(*base);
+        Collection& from = *db->findCollection(gp.key, element->key);
+        Vault* other = nullptr;
+        for (const auto& pk : db->packs())
+            for (const auto& v : pk->vaults)
+                if (v->name == elsewhere->name) other = v.get();
+        Collection& copy = copyOf(*db, from, *other);
+        const std::string text = record(*db, from, copy, vltEd), copyName = db->names().format(copy.key);
+        CHECK_EQ(text, "copy_node gameplay " + names.format(element->key) + " " + names.format(element->parent->key) + " " + copyName +
+                           "\nchange_vault gameplay " + copyName + " " + other->name + "\n");
+        runsAlike(text, *db, copy, vltEd);
+    }
 }

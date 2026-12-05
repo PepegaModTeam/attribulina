@@ -9,8 +9,8 @@
 // the script runs on the game's packs, and the ones it changed are saved with
 // the copies the game's memory files hold of them, each file's first
 // original kept as .bak (core/Install.h). nfsms scripts run NFS-VltEd
-// compatible unless Advanced Options turns it off, as the mods were made for
-// NFS-VltEd (the user's call).
+// compatible unless the switch under the mod's path turns it off (OGVI
+// mode), as the mods were made for NFS-VltEd (the user's call).
 //
 // The window shows the step, a status line and, on request, the Log, which
 // ends with how the installation went. Every run also writes a timestamped
@@ -260,7 +260,8 @@ namespace installer
 			return trackMods_;
 		}
 		void setTrackMods(bool on);
-		// Advanced Options' NFS-VltEd compatible: on (the default), NFS-VltEd
+		// NFS-VltEd compatible, under the mod's path on the first page (the
+		// user's request, 2026-12-05): on (the default), NFS-VltEd
 		// mode, nfsms run as NFS-VltEd 4.6 runs it; off, OGVI mode, as OGVI runs
 		// it (nfsms::RunSettings::vltEd). NfsmsVltEd in mod_installer.ini, as the
 		// editor's ini names it.

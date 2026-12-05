@@ -612,7 +612,8 @@ namespace attrib
 	}
 
 	Collection& DuplicateGameplayElement(Database& db, const GameplayModel& m, Collection& src, const std::string& newPath,
-										 bool withChildren, std::vector<std::string>* warnings)
+										 bool withChildren, std::vector<std::string>* warnings,
+										 std::vector<std::pair<const Collection*, Collection*>>* made)
 	{
 		ClassDef* cls = m.cls();
 		if (!cls) throw std::runtime_error("no gameplay class is loaded");
@@ -736,6 +737,8 @@ namespace attrib
 		}
 		Collection& root = *copies[&src];
 		if (Collection* ow = m.owner(&src)) AppendKey(db, *ow, root.key);
+		if (made)
+			for (Collection* o : subtree) made->push_back({ o, copies[o] });
 		return root;
 	}
 

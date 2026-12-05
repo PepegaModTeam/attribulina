@@ -293,6 +293,18 @@ namespace attrib::nfsms
 	// needs (the change recorder passes its copy).
 	std::vector<std::string> FromStatements(const Database& db, const std::vector<script::Statement>& statements,
 											const PropertyNames* names = nullptr, bool vltEd = false, const Database* before = nullptr);
+	// The change recorder's other form for copies (Edit > Record Copies as
+	// copy_node): each `collection` statement that makes a collection `copies`
+	// maps to the one it was copied from (class << 32 | key, both) becomes
+	// `create ... from` it, which FromStatements writes as copy_node, with only
+	// the values the copy doesn't take from its source (the source as `before`
+	// has it, else as `db` has it). copy_node names the copy in CollectionName,
+	// as both tools do (NFS-VltEd only when it is a layout field), so that line
+	// is left out. A copy outside its source's vault needs change_vault, which
+	// NFS-VltEd runs only on gameplay nodes: in NFS-VltEd mode another class's
+	// copy there stays add_node. Everything else is as it was.
+	std::vector<script::Statement> CopiesAsCopyNodes(const Database& before, const Database& db, std::vector<script::Statement> statements,
+													 const std::map<uint64_t, uint64_t>& copies, bool vltEd);
 	// The names among `tables` for this database's game, or null.
 	std::shared_ptr<const PropertyNames> NamesFor(const Database& db, const std::vector<std::shared_ptr<const PropertyNames>>& tables);
 

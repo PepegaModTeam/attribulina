@@ -5,7 +5,7 @@
 ## The steps
 
 1. **Mod and Game**, on one page, in either order.
-   - **The mod:** a mod script (`.amod`) or an nfsms script (`.nfsms`), with the files that came with it. A path on the command line, a file dropped on the exe or on the window, or Browse gives it. The page shows the mod's title, author, version and description: a mod script's own lines, or an nfsms script's `# amod` block (`doc/nfsms.md`, "The mod's title and version"), else its file name and its `ui_text` lines. A mod script that doesn't read shows its error.
+   - **The mod:** a mod script (`.amod`) or an nfsms script (`.nfsms`), with the files that came with it. A path on the command line, a file dropped on the exe or on the window, or Browse gives it. Right under its path is **NFS-VltEd compatible** (`NfsmsVltEd` in `mod_installer.ini`, the editor's name for its own switch), so it is seen before Next (the user's request, 2026-12-05; it was in Advanced Options). On (the default), NFS-VltEd mode: an nfsms script runs as NFS-VltEd 4.6 runs it, for mods made with NFS-VltEd. Off, OGVI mode: it runs as OGVI and the community Attribulator run it, with their commands, VaultLib's names and value types and OGVI's setup (each radio group starts on its first button), for mods made with OGVI. Switching resets an nfsms mod's choices to the mode's, and the Log says which mode each nfsms mod ran in. Mod scripts don't change. The page shows the mod's title, author, version and description: a mod script's own lines, or an nfsms script's `# amod` block (`doc/nfsms.md`, "The mod's title and version"), else its file name and its `ui_text` lines. A mod script that doesn't read shows its error.
    - **The game:** the folder the game is installed in. Its database is always in its `GLOBAL` folder, in any case, with `attributes.bin` there (`FindGameFolder`). The `GLOBAL` folder itself, or the `attributes.bin` in it, works too. Every pack there loads as attribcli and the editor load a folder. The page names the game and platform, the packs, the memory files that hold copies of them (`doc/memory-files.md`) and how many entries the game's list of installed mods has. When the files don't say for certain which game they are from, it says what it guessed and offers a list to pick another. A folder on the command line or dropped on the window is the game's. The folders chosen before are kept in `mod_installer.ini` in the user's folder, and the last one loads by itself when the program starts.
    - The game needs no mod: with only the game chosen, Installed Mods (below) shows its list and uninstalls from it.
 2. **Options.** A mod script's options, drawn as the editor's Apply Script prompt draws them, or an nfsms script's setup, drawn as the editor's nfsms Setup prompt draws it: the pictures, the text, the check boxes and radio buttons (`app/ScriptSetup.h`). A mod without options says so.
@@ -20,7 +20,7 @@ Once the mod is installed, or failed to be, the steps before are locked: the lis
 ## How it runs scripts
 
 - A mod script runs as Apply Script does without Strict: it stops at its first error, and then nothing is saved.
-- An nfsms script runs in NFS-VltEd mode (`nfsms::RunSettings::vltEd`, `doc/nfsms.md`), as most nfsms mods are made for NFS-VltEd (the user's call), unless Advanced Options turns NFS-VltEd compatible off, for OGVI mode. A line that fails is logged and the next one runs, as in both tools. In NFS-VltEd mode a script NFS-VltEd's installer refuses runs none of its lines, and `file_copy` and `folder_create` write into the game's folder; OGVI mode skips those two lines, as OGVI does.
+- An nfsms script runs in NFS-VltEd mode (`nfsms::RunSettings::vltEd`, `doc/nfsms.md`), as most nfsms mods are made for NFS-VltEd (the user's call), unless NFS-VltEd compatible, under the mod's path, is turned off for OGVI mode. A line that fails is logged and the next one runs, as in both tools. In NFS-VltEd mode a script NFS-VltEd's installer refuses runs none of its lines, and `file_copy` and `folder_create` write into the game's folder; OGVI mode skips those two lines, as OGVI does.
 - Names a script gives new collections go to `user_keys.txt` in the user's folder, as attribcli adds them, so the editor shows them.
 
 ## The list of installed mods
@@ -62,10 +62,7 @@ end
 
 **Installed Mods...**, the button at the bottom left beside Advanced Options, on every step, opens the list of the game chosen, with or without a mod: a table of the mods with their version, author, time and result, and the one clicked in full below it (its script, SHA-256 with a Copy button, game, program, options, files and what uninstalling it sets back). `certutil -hashfile <script> SHA256` prints the same SHA-256 for the same file on Windows. Uninstall... and Remove from List... act on the mod clicked, each after asking.
 
-**Advanced Options** has two check boxes, both on by default and kept in `mod_installer.ini`:
-
-- Keep a list of installed mods (`TrackMods`). Off, installing neither reads the list nor adds to it, and nothing is traced or checked.
-- NFS-VltEd compatible (`NfsmsVltEd`, the editor's name for its own switch). On (the default), NFS-VltEd mode: an nfsms script runs as NFS-VltEd 4.6 runs it, for mods made with NFS-VltEd. Off, OGVI mode: it runs as OGVI and the community Attribulator run it, with their commands, VaultLib's names and value types and OGVI's setup (each radio group starts on its first button), for mods made with OGVI. Switching resets an nfsms mod's choices to the mode's. The Log says which mode each nfsms mod ran in. Mod scripts don't change.
+**Advanced Options** has one check box, Keep a list of installed mods (`TrackMods` in `mod_installer.ini`, on by default). Off, installing neither reads the list nor adds to it, and nothing is traced or checked.
 
 ## What a mod changed: its trace
 

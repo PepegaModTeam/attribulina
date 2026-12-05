@@ -313,6 +313,10 @@ namespace app
 		for (size_t i = 0; i < r.created.size() && i < clip.collections.size(); ++i)
 		{
 			Collection& n = *r.created[i];
+			// A copy of a collection of this window's database: the recorder can
+			// write it as copy_node.
+			if (clip.source == instanceId_)
+				if (const Collection* from = db_->findCollection(clip.classKey, clip.collections[i].key)) noteCopy(*from, n);
 			SetCollectionNameField(*db_, n);
 			const std::string& was = clip.collections[i].name;
 			if (was.empty() || !names.find(n.key) || names.format(n.key) == was || !isGameplay(&n) || !n.find(StringHash32("bytecode")))
@@ -624,6 +628,10 @@ namespace app
 		ImGui::Separator();
 		if (ImGui::MenuItem("NFS-VltEd Compatible nfsms", nullptr, &nfsmsVltEd_)) ImGui::MarkIniSettingsDirty();
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kVltEdTip);
+		if (ImGui::MenuItem("Record Copies as copy_node", nullptr, &nfsmsCopyNode_)) ImGui::MarkIniSettingsDirty();
+		ImGui::SetItemTooltip("How the nfsms window's Record changes writes a copy, a duplicate or a paste of collections copied in "
+							  "this window.\nOff (the default): add_node, then each value on a line of its own.\nOn: copy_node from "
+							  "the collection it was copied from, as older tools wrote copies, then only the values that differ.");
 		if (ImGui::MenuItem("Allow Arrays Past Their Limit", nullptr, &arraysPastLimit_)) ImGui::MarkIniSettingsDirty();
 		ImGui::SetItemTooltip("Lets an array hold more elements than its field's definition allows (GEAR_RATIO's 9), with a "
 							  "warning.\nGame code made for that count may ignore the rest or misbehave. An array in the "
@@ -1131,6 +1139,7 @@ namespace app
 		// Not a file Save All removes, and not a change for the recorder.
 		savedPacks_.erase(path);
 		savedCompression_.erase(path);
+		unloadedPaths_.insert(path); // Reload leaves it out
 		structureChanged();
 		recordBase_.reset();
 		recordDirty_.clear();

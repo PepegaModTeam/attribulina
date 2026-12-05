@@ -1278,6 +1278,17 @@ namespace installer
 		ImGui::SameLine();
 		if (ImGui::Button("Browse...##mod"))
 			if (const auto p = host_.openFileDialog("Choose the mod", { { "Mod scripts", "*.amod;*.nfsms" }, { "All files", "*.*" } })) openMod(*p);
+		// How an nfsms mod runs, under the mod so it is seen before Next.
+		ImGui::BeginDisabled(busy_ || finished());
+		bool vltEd = vltEd_;
+		if (app::Checkbox("NFS-VltEd compatible", &vltEd)) setVltEd(vltEd);
+		ImGui::EndDisabled();
+		ImGui::PushTextWrapPos(0);
+		ImGui::TextDisabled("On (the default): NFS-VltEd mode. nfsms scripts run as NFS-VltEd 4.6 runs them: its words for the parts "
+			"of values, its value widths, its setup and its quirks, for mods made with NFS-VltEd. Off: OGVI mode. They run as OGVI and "
+			"the community Attribulator run them: their commands, VaultLib's names and value types, and OGVI's setup, for mods made "
+			"with OGVI. Mod scripts (.amod) don't change.");
+		ImGui::PopTextWrapPos();
 		if (!modError_.empty())
 		{
 			ImGui::Spacing();
@@ -1295,7 +1306,7 @@ namespace installer
 			if (!by.empty()) ImGui::TextDisabled("%s", by.c_str());
 			ImGui::TextDisabled("%s", !mod_->isNfsms ? "An Attribulina mod script."
 				: vltEd_ ? "An nfsms script, run in NFS-VltEd mode, as NFS-VltEd 4.6 runs it."
-				: "An nfsms script, run in OGVI mode, as OGVI runs it (NFS-VltEd compatible is off in Advanced Options).");
+				: "An nfsms script, run in OGVI mode, as OGVI runs it (NFS-VltEd compatible is off).");
 			if (!mod_->isNfsms)
 				if (const auto t = ParseScriptTarget(mod_->amod.meta("game"))) ImGui::TextDisabled("Written for %s.", t->name().c_str());
 			if (!mod_->description.empty())
@@ -1421,7 +1432,7 @@ namespace installer
 		if (mod_->isNfsms)
 		{
 			ImGui::TextDisabled("%s", vltEd_ ? "nfsms scripts run in NFS-VltEd mode, as NFS-VltEd 4.6 runs them."
-				: "nfsms scripts run in OGVI mode, as OGVI runs them (NFS-VltEd compatible is off in Advanced Options).");
+				: "nfsms scripts run in OGVI mode, as OGVI runs them (NFS-VltEd compatible is off on the first page).");
 			ImGui::Spacing();
 			if (!mod_->nfsms.hasSetup())
 			{
@@ -1711,15 +1722,6 @@ namespace installer
 			"a trace of what it changed in attribulina_traces beside it. A mod the list has already asks before it is installed again, and "
 			"one that changes what a listed mod changed asks whether to uninstall that one first. The game reads neither. The Installed "
 			"Mods button shows the list and uninstalls a mod.");
-		ImGui::Spacing();
-		ImGui::BeginDisabled(busy_);
-		bool vltEd = vltEd_;
-		if (app::Checkbox("NFS-VltEd compatible", &vltEd)) setVltEd(vltEd);
-		ImGui::EndDisabled();
-		ImGui::TextDisabled("On (the default): NFS-VltEd mode. nfsms scripts run as NFS-VltEd 4.6 runs them: its words for the "
-			"parts of values, its value widths, its setup and its quirks, for mods made with NFS-VltEd. Off: OGVI mode. They run as "
-			"OGVI and the community Attribulator run them: their commands, VaultLib's names and value types, and OGVI's setup, "
-			"for mods made with OGVI. Mod scripts don't change.");
 		ImGui::PopTextWrapPos();
 		ImGui::EndPopup();
 	}

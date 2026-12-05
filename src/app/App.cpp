@@ -216,10 +216,12 @@ namespace app
 			else if (k == "NfsmsFollow") self->nfsmsFollow_ = v == "1";
 			else if (k == "NfsmsStrict") self->nfsmsStrict_ = v == "1";
 			else if (k == "NfsmsVltEd") self->nfsmsVltEd_ = v == "1";
+			else if (k == "NfsmsCopyNode") self->nfsmsCopyNode_ = v == "1";
 			else if (k == "RecordScript") self->recordAmod_ = v == "1";
 			else if (k == "RecordNfsms") self->recordNfsms_ = v == "1";
 			else if (k == "OpenPanels") self->setOpenPanels(v);
 			else if (k == "GameplayView") self->view_.gameplayView = v == "1";
+			else if (k == "CountUnder") self->view_.countUnder = v == "1";
 			else if (k == "DetectGame") self->detectTarget_ = v != "0";
 			else if (k == "ArraysPastLimit") self->arraysPastLimit_ = v == "1";
 			else if (k == "CopyCrLf") CodeEditor::setCopyCrLf(v == "1");
@@ -233,6 +235,7 @@ namespace app
 			out->appendf("[%s][Settings]\n", hh->TypeName);
 			out->appendf("Theme=%s\n", ThemeName(self->theme_));
 			out->appendf("GameplayView=%d\n", self->view_.gameplayView ? 1 : 0);
+			out->appendf("CountUnder=%d\n", self->view_.countUnder ? 1 : 0);
 			out->appendf("DetectGame=%d\n", self->detectTarget_ ? 1 : 0);
 			out->appendf("ArraysPastLimit=%d\n", self->arraysPastLimit_ ? 1 : 0);
 			out->appendf("CopyCrLf=%d\n", CodeEditor::copyCrLf() ? 1 : 0);
@@ -240,8 +243,9 @@ namespace app
 			out->appendf("UpdateMemoryFiles=%d\n", self->updateMemoryFiles_ ? 1 : 0);
 			out->appendf("TrackMods=%d\n", self->trackMods_ ? 1 : 0);
 			out->appendf("OpenPanels=%s\n", self->openPanels().c_str());
-			out->appendf("NfsmsFollow=%d\nNfsmsStrict=%d\nNfsmsVltEd=%d\nRecordScript=%d\nRecordNfsms=%d\n", self->nfsmsFollow_ ? 1 : 0,
-				self->nfsmsStrict_ ? 1 : 0, self->nfsmsVltEd_ ? 1 : 0, self->recordAmod_ ? 1 : 0, self->recordNfsms_ ? 1 : 0);
+			out->appendf("NfsmsFollow=%d\nNfsmsStrict=%d\nNfsmsVltEd=%d\nNfsmsCopyNode=%d\nRecordScript=%d\nRecordNfsms=%d\n", self->nfsmsFollow_ ? 1 : 0,
+				self->nfsmsStrict_ ? 1 : 0, self->nfsmsVltEd_ ? 1 : 0, self->nfsmsCopyNode_ ? 1 : 0, self->recordAmod_ ? 1 : 0,
+				self->recordNfsms_ ? 1 : 0);
 			if (!self->settings_.windowPlacement.empty()) out->appendf("WindowPlacement=%s\n", self->settings_.windowPlacement.c_str());
 			for (const auto& [name, colour] : self->prefs_.colour)
 				out->appendf("%s=%s\n", colour ? "ShowAsColour" : "ShowAsNumbers", name.c_str());
@@ -676,6 +680,9 @@ namespace app
 		const size_t packsBefore = db_ ? db_->packs().size() : 0;
 		if (folder) ok = openFolder(path);
 		else ok = openFile(path);
+		// What Reload opens again.
+		if (db_ && db_->packs().size() > packsBefore && std::find(openedPaths_.begin(), openedPaths_.end(), path) == openedPaths_.end())
+			openedPaths_.push_back(path);
 		// Loading isn't undone: the history starts again from what is open now.
 		if (db_ && db_->packs().size() != packsBefore) resetUndo();
 		// Favourites are the database folder's, whether the folder or one of its files was opened.
@@ -686,6 +693,132 @@ namespace app
 		// shouldn't keep it off the recent list.
 		if (ok || (folder && db_ && !db_->packs().empty())) addRecent(path);
 		updateTitle();
+		return ok;
+	}
+
+	bool App::reload()
+	{
+		if (!db_ || db_->packs().empty()) return false;
+		std::vector<std::string> paths = openedPaths_;
+		if (paths.empty())
+			for (const auto& pk : db_->packs()) paths.push_back(pk->path);
+		const std::set<std::string> unloaded = unloadedPaths_;
+		const Target target = db_->target();
+		// Packs added since (an event vault file made and saved here) are read too.
+		std::vector<std::string> openPacks;
+		for (const auto& pk : db_->packs()) openPacks.push_back(pk->path);
+		log(LogLevel::Info, "Reloading the open files from disk");
+
+		// Everything pointing into the database goes by key to the new one, as undo does.
+		using Id = std::pair<uint32_t, uint32_t>;
+		auto idOf = [](const Collection* c) { return c ? Id{ c->classKey, c->key } : Id{ 0, 0 }; };
+		std::vector<Id> tabIds;
+		for (const Tab& t : tabs_) tabIds.push_back(idOf(t.collection));
+		const Id sel = idOf(selected_), sbActivity = idOf(sbActivity_), sbState = idOf(sbState_), sbHandler = idOf(sbHandler_);
+		selected_ = nullptr;
+		for (Tab& t : tabs_) t.collection = nullptr;
+		sbActivity_ = sbState_ = sbHandler_ = nullptr;
+		sbBoxes_.clear();
+		sbSourceFor_ = nullptr; // its code is read again from the handler
+		pendingTarget_ = pendingTemplate_ = nullptr;
+		pendingClass_ = nullptr;
+		pendingVault_ = nullptr;
+		pendingPack_ = nullptr;
+		explorerFocus_ = explorerTarget_ = {};
+		dropSource_ = dropParent_ = nullptr;
+		dropClass_ = nullptr;
+		pendingEdit_ = {};
+		reveal_.clear();
+		scrollToClass_ = nullptr;
+		cut_.clear();
+		cutText_.clear();
+
+		// Read as the files were opened, into a database of the same game and platform.
+		std::unique_ptr<Database> old = std::move(db_);
+		auto savedPacks = std::move(savedPacks_);
+		auto savedCompression = std::move(savedCompression_);
+		const attrib::ModListUpdate pendingList = pendingList_;
+		savedPacks_.clear();
+		savedCompression_.clear();
+		pendingList_ = {}; // the mods applied since the last save go with their changes
+		openedPaths_.clear();
+		unloadedPaths_.clear();
+		ensureDatabase();
+		treesToReset_ = 0; // the trees stay open as they were, as across an undo
+		db_->setTarget(target);
+		for (const std::string& p : paths) load(p);
+		if (db_->hasSchema())
+			for (const std::string& p : openPacks)
+			{
+				// One not saved yet has no file: it goes with the other unsaved changes.
+				std::error_code ec;
+				const bool open = std::any_of(db_->packs().begin(), db_->packs().end(), [&](const auto& pk) { return pk->path == p; });
+				if (!open && !unloaded.count(p) && fs::is_regular_file(FromUtf8(p), ec)) load(p);
+			}
+		std::vector<LoadedPack*> out;
+		for (const auto& pk : db_->packs())
+			if (unloaded.count(pk->path) && db_->unloadProblem(*pk).empty()) out.push_back(pk.get());
+		for (LoadedPack* pk : out)
+		{
+			// Not a file Save All removes (App::unloadPack).
+			const std::string path = pk->path;
+			if (db_->unloadPack(*pk).empty())
+			{
+				unloadedPaths_.insert(path);
+				savedPacks_.erase(path);
+				savedCompression_.erase(path);
+			}
+		}
+		const bool ok = !db_->packs().empty();
+		if (ok)
+		{
+			if (!out.empty()) resetUndo();
+			recordBase_.reset();
+			recordDirty_.clear();
+			recordStructure_ = false;
+			recordCopies_.clear();
+			modDraft_.reset();
+			modBefore_.reset();
+			modsPlan_.reset();
+			modClashes_.clear();
+			modClashesWaiting_ = false;
+			readModList();
+		}
+		else
+		{
+			// Nothing read: what was open stays, unsaved changes and all.
+			db_ = std::move(old);
+			savedPacks_ = std::move(savedPacks);
+			savedCompression_ = std::move(savedCompression);
+			pendingList_ = pendingList;
+			openedPaths_ = paths;
+			unloadedPaths_ = unloaded;
+			// load() let them go with the empty database.
+			const std::string f = databaseFolder();
+			useFavoritesOf(f.empty() ? f : NormalPath(f));
+			readModList();
+		}
+		structureChanged();
+
+		auto find = [&](Id id) { return id == Id{ 0, 0 } ? nullptr : db_->findCollection(id.first, id.second); };
+		for (size_t i = tabs_.size(); i-- > 0;)
+		{
+			Tab& t = tabs_[i];
+			t.collection = find(tabIds[i]);
+			// Gone from the file: the latest place in its history that is there.
+			for (int h = int(t.history.size()) - 1; !t.collection && h >= 0; --h)
+				if ((t.collection = find(t.history[size_t(h)]))) t.historyPos = h;
+			if (!t.collection) closeTab(i);
+		}
+		if (activeTab_ >= tabs_.size()) activeTab_ = tabs_.empty() ? 0 : tabs_.size() - 1;
+		selected_ = tabs_.empty() ? nullptr : tabs_[activeTab_].collection;
+		if (Collection* f = find(sel); f && f != selected_) select(f, false);
+		sbActivity_ = find(sbActivity);
+		sbState_ = sbActivity_ ? find(sbState) : nullptr;
+		sbHandler_ = sbState_ ? find(sbHandler) : nullptr;
+		updateTitle();
+		if (ok) log(LogLevel::Info, "Reloaded " + std::to_string(db_->packs().size()) + " file" + (db_->packs().size() == 1 ? "" : "s"));
+		else log(LogLevel::Error, "Could not reload: no file read again. The database stays as it was, with its unsaved changes.");
 		return ok;
 	}
 
@@ -733,6 +866,7 @@ namespace app
 				log(LogLevel::Warning, "Repaired " + path + " as it loaded. It counts as changed, and saving writes it corrected.");
 			checkPackTwin(pk);
 			checkMemoryFiles(pk);
+			unloadedPaths_.erase(pk.path); // opened again
 			structureChanged();
 			recordBase_.reset(); // loading isn't a change to record
 			return true;
@@ -1351,12 +1485,15 @@ namespace app
 	void App::closeAll()
 	{
 		db_.reset();
+		openedPaths_.clear();
+		unloadedPaths_.clear();
 		useFavoritesOf({});
 		treesToReset_ = ~0u;
 		treeToggle_ = treeFocus_ = {};
 		treeToggleAll_ = Tree::None;
 		recordBase_.reset(); // made again from the next database
 		recordDirty_.clear();
+		recordCopies_.clear();
 		selected_ = nullptr;
 		tabs_.clear();
 		activeTab_ = 0;
@@ -1572,6 +1709,7 @@ namespace app
 		sortedClasses_.clear();
 		sortedRoots_.clear();
 		sortedChildren_.clear();
+		underCount_.clear();
 		sortedFields_.clear();
 		index_.version = ~0ull;
 		gameplay_.reset();
@@ -1602,6 +1740,15 @@ namespace app
 				}
 			}
 			std::sort(roots.begin(), roots.end(), byName);
+			// What View > Show Counts Under Collections shows: everything under each.
+			std::function<size_t(const Collection*)> count = [&](const Collection* c)
+			{
+				size_t n = 0;
+				for (const Collection* ch : c->children) n += 1 + count(ch);
+				if (n) underCount_[c] = n;
+				return n;
+			};
+			for (const Collection* c : roots) count(c);
 			auto& fields = sortedFields_[cls];
 			for (const auto& f : cls->fields) fields.push_back(&f);
 			std::sort(fields.begin(), fields.end(), byName);
@@ -1905,6 +2052,27 @@ namespace app
 		return true;
 	}
 
+	void App::runNfsmsFile(bool vltEd)
+	{
+		const auto p = host_.openFileDialog(vltEd ? "Run nfsms script in NFS-VltEd mode" : "Run nfsms script in OGVI mode",
+			{ {"nfsms scripts", "*.nfsms"}, {"All files", "*.*"} });
+		if (!p) return;
+		std::string text;
+		if (!loadScriptFile(*p, text)) return;
+		// The window, its setup prompt and its next runs go by the mode chosen.
+		if (nfsmsVltEd_ != vltEd)
+		{
+			nfsmsVltEd_ = vltEd;
+			ImGui::MarkIniSettingsDirty();
+			log(LogLevel::Info, vltEd ? "NFS-VltEd compatible is on: nfsms scripts run in NFS-VltEd mode."
+				: "NFS-VltEd compatible is off: nfsms scripts run in OGVI mode.");
+		}
+		const nfsms::Script parsed = nfsms::Parse(text, ToUtf8(FromUtf8(*p).filename()), ToUtf8(FromUtf8(*p).parent_path()));
+		draftMod(*p, text, true, install::ModInfoOf(parsed));
+		setNfsmsText(std::move(text), *p);
+		runNfsms(0, 0, true);
+	}
+
 	void App::drawMenuBar()
 	{
 		if (!ImGui::BeginMainMenuBar()) return;
@@ -1942,6 +2110,15 @@ namespace app
 				if (ImGui::MenuItem("Clear List")) clearRecent();
 				ImGui::EndMenu();
 			}
+			if (ImGui::MenuItem("Reload", nullptr, false, db_ && !db_->packs().empty()))
+			{
+				if (hasUnsavedChanges()) request(Pending::ConfirmReload);
+				else reload();
+			}
+			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+				ImGui::SetTooltip("Reads the open folder or files again from disk, as opening them again does: for files changed\n"
+					"outside Attribulina. Tabs stay on their collections. Unsaved changes are lost (it asks first),\n"
+					"and the undo history starts again.");
 			if (ImGui::MenuItem("Detect Game and Platform", nullptr, detectTarget_)) setDetectTarget(!detectTarget_);
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("On: a database's files say which game and platform they are from, and Attribulina asks only when they\n"
@@ -2032,23 +2209,25 @@ namespace app
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Applies a mod script (.amod) to the open database, after asking for its options");
 			const std::string noNfsms = nfsmsUnavailable();
-			if (ImGui::MenuItem("Run nfsms Script...", nullptr, false, db_ != nullptr && noNfsms.empty()))
+			static const struct
 			{
-				if (auto p = host_.openFileDialog("Run nfsms script", { {"nfsms scripts", "*.nfsms"}, {"All files", "*.*"} }))
-				{
-					std::string text;
-					if (loadScriptFile(*p, text))
-					{
-						const nfsms::Script parsed = nfsms::Parse(text, ToUtf8(FromUtf8(*p).filename()), ToUtf8(FromUtf8(*p).parent_path()));
-						draftMod(*p, text, true, install::ModInfoOf(parsed));
-						setNfsmsText(std::move(text), *p);
-						runNfsms(0, 0, true);
-					}
-				}
+				const char* label;
+				bool vltEd;
+				const char* tip;
+			} kRuns[] = {
+				{ "Run nfsms Script in NFS-VltEd Mode...", true,
+				  "Opens an nfsms script in the nfsms window and runs it as NFS-VltEd 4.6 runs it, for mods made with\n"
+				  "NFS-VltEd. NFS-VltEd compatible goes on, so the window runs it that way again." },
+				{ "Run nfsms Script in OGVI Mode...", false,
+				  "Opens an nfsms script in the nfsms window and runs it as OGVI and the community Attribulator run it,\n"
+				  "for mods made with OGVI. NFS-VltEd compatible goes off, so the window runs it that way again." },
+			};
+			for (const auto& run : kRuns)
+			{
+				if (ImGui::MenuItem(run.label, nullptr, false, db_ != nullptr && noNfsms.empty())) runNfsmsFile(run.vltEd);
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", noNfsms.empty() ? run.tip : (noNfsms + ".").c_str());
 			}
-			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-				ImGui::SetTooltip("%s", noNfsms.empty() ? "Opens a script from NFS-VltEd or Attribulator in the nfsms window and runs it"
-					: (noNfsms + ".").c_str());
 			if (ImGui::MenuItem("Export Changes as Script...", nullptr, false, db_ != nullptr)) request(Pending::ExportChanges);
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Writes what you changed as a script in the Script panel, to save and share");
@@ -2108,6 +2287,10 @@ namespace app
 			ImGui::MenuItem("Expand Arrays", nullptr, &view_.expandArrays);
 			ImGui::MenuItem("Show Inherited Values", nullptr, &view_.showInherited);
 			ImGui::MenuItem("Show Unset Fields", nullptr, &view_.showUnset);
+			if (ImGui::MenuItem("Show Counts Under Collections", nullptr, &view_.countUnder)) ImGui::MarkIniSettingsDirty();
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("In the Classes tree, each collection with collections under it shows how many, all of them\n"
+					"counted as a class counts its own: cameranos (3), then default (2) under it.");
 			if (ImGui::MenuItem("Gameplay View", nullptr, &view_.gameplayView)) ImGui::MarkIniSettingsDirty();
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("Shows the gameplay class as folders and templates, with references between elements resolved");
@@ -2399,7 +2582,10 @@ namespace app
 		}
 		const bool cut = isCut(c);
 		if (cut) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-		const bool open = ImGui::TreeNodeEx(KeyId(c->key), flags, "%s", db_->names().format(c->key).c_str());
+		const auto under = view_.countUnder ? underCount_.find(c) : underCount_.end();
+		const bool open = under != underCount_.end()
+			? ImGui::TreeNodeEx(KeyId(c->key), flags, "%s  (%zu)", db_->names().format(c->key).c_str(), under->second)
+			: ImGui::TreeNodeEx(KeyId(c->key), flags, "%s", db_->names().format(c->key).c_str());
 		if (cut) ImGui::PopStyleColor();
 		if ((ImGui::IsItemClicked(ImGuiMouseButton_Left) || ImGui::IsItemClicked(ImGuiMouseButton_Right)) && !ImGui::IsItemToggledOpen())
 			select(c);
@@ -3808,7 +3994,8 @@ namespace app
 			case Pending::Rename: id = "Rename Collection"; break;
 			case Pending::Delete: id = "Delete Collection"; break;
 			case Pending::ConfirmClose:
-			case Pending::ConfirmCloseAll: id = "Unsaved Changes"; break;
+			case Pending::ConfirmCloseAll:
+			case Pending::ConfirmReload: id = "Unsaved Changes"; break;
 			case Pending::ConfirmReplace: id = "Another Database"; break;
 			case Pending::MoveToVault: id = "Move to Vault"; break;
 			case Pending::About: id = "About Attribulina"; break;
@@ -3988,10 +4175,13 @@ namespace app
 				if (p->dirty) ImGui::BulletText("%s", p->path.c_str());
 			for (const std::string& f : removedFiles()) ImGui::BulletText("%s (deleted)", f.c_str());
 			const Pending what = pending_;
+			if (what == Pending::ConfirmReload)
+				ImGui::TextDisabled("Reload reads the files again from disk. Discard drops these changes first.");
 			auto proceed = [&]()
 			{
 				if (what == Pending::ConfirmClose) host_.quit();
 				else if (what == Pending::ConfirmCloseAll) closeAll();
+				else if (what == Pending::ConfirmReload) reload();
 			};
 			// Cancel between the two that act, and the keyboard on it: Enter keeps
 			// everything as it is.

@@ -593,7 +593,9 @@ namespace app
 				try
 				{
 					std::vector<std::string> warnings;
-					Collection& n = DuplicateGameplayElement(*db_, m, *src, nameInput_, withChildren_, &warnings);
+					std::vector<std::pair<const Collection*, Collection*>> made;
+					Collection& n = DuplicateGameplayElement(*db_, m, *src, nameInput_, withChildren_, &warnings, &made);
+					for (const auto& [from, copy] : made) noteCopy(*from, *copy);
 					for (const std::string& w : warnings) log(LogLevel::Warning, w);
 					rememberName(nameInput_);
 					nameAction("Duplicate " + oldPath);

@@ -189,9 +189,11 @@ namespace attrib
 	// (GCollectionKey values and path Texts) are re-pointed at the copies. Copied
 	// message handlers are recompiled with their new function name (h_ + hash of
 	// the new path); one that can't be keeps its old Lua and gets a line in
-	// `warnings`.
+	// `warnings`. `made`, when given, gets each original with its copy (the
+	// change recorder's copy_node form).
 	Collection& DuplicateGameplayElement(Database& db, const GameplayModel& m, Collection& src, const std::string& newPath,
-										 bool withChildren, std::vector<std::string>* warnings = nullptr);
+										 bool withChildren, std::vector<std::string>* warnings = nullptr,
+										 std::vector<std::pair<const Collection*, Collection*>>* made = nullptr);
 
 	// Recompiles a handler's Lua with its function renamed to match the handler's
 	// (current) name: decompile, rename `oldFunction`, compile. Returns false with

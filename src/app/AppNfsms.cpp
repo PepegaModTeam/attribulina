@@ -111,6 +111,13 @@ namespace app
 		if (recordBase_ && db_) copyForRecording();
 		recordDirty_.clear();
 		recordStructure_ = false;
+		recordCopies_.clear();
+	}
+
+	void App::noteCopy(const Collection& from, const Collection& copy)
+	{
+		if (&from != &copy && from.classKey == copy.classKey)
+			recordCopies_[(uint64_t(copy.classKey) << 32) | copy.key] = (uint64_t(from.classKey) << 32) | from.key;
 	}
 
 	void App::flushRecording()
@@ -120,6 +127,7 @@ namespace app
 			recordBase_.reset();
 			recordDirty_.clear();
 			recordStructure_ = false;
+			recordCopies_.clear();
 			return;
 		}
 		if (recordSuppress_) return;
@@ -129,8 +137,11 @@ namespace app
 			copyForRecording();
 			recordDirty_.clear();
 			recordStructure_ = false;
+			recordCopies_.clear();
 			return;
 		}
+		const std::map<uint64_t, uint64_t> copies = std::move(recordCopies_);
+		recordCopies_.clear();
 		std::vector<sc::Statement> out;
 		if (recordStructure_)
 		{
@@ -156,7 +167,13 @@ namespace app
 		// inherited there gets add_field first, as NFS-VltEd needs.
 		std::vector<std::string> nfsmsLines;
 		if (recordNfsms_ && nfsmsUnavailable().empty())
-			nfsmsLines = ns::FromStatements(*db_, out, ns::NamesFor(*db_, nfsmsNames_).get(), nfsmsVltEd_, recordBase_.get());
+		{
+			// A copy as copy_node, when that is the choice; the Script panel and
+			// the copy of the database take the statements as they are.
+			const std::vector<sc::Statement> lines = nfsmsCopyNode_ && !copies.empty()
+				? ns::CopiesAsCopyNodes(*recordBase_, *db_, out, copies, nfsmsVltEd_) : out;
+			nfsmsLines = ns::FromStatements(*db_, lines, ns::NamesFor(*db_, nfsmsNames_).get(), nfsmsVltEd_, recordBase_.get());
+		}
 		// The copy follows, so the next change is measured from here.
 		sc::Script sync;
 		sync.statements = out;

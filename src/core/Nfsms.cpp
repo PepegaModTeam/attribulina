@@ -5216,8 +5216,11 @@ namespace attrib::nfsms
 						const ClassDef* k = db_.findClass(KeyOf(cls));
 						if (!s.vault.empty())
 						{
-							// The vault, when it isn't the one add_node picks.
-							const Collection* p = k && s.hasUnder && !s.under.root ? db_.findCollection(k->key, KeyOf(nameOf(s.under.name))) : nullptr;
+							// The vault, when it isn't the one add_node picks (the parent's) or
+							// copy_node does (the source's).
+							const std::string by = s.kind == K::Create && s.hasFrom ? s.from.name
+								: s.hasUnder && !s.under.root ? s.under.name : std::string();
+							const Collection* p = k && !by.empty() ? db_.findCollection(k->key, KeyOf(nameOf(by))) : nullptr;
 							if (!p || !p->vault || p->vault->name != s.vault) out.push_back("change_vault " + Token(cls) + " " + Token(n) + " " + Token(s.vault));
 						}
 						// NFS-VltEd's new node has its layout fields only (a copy, its
@@ -6331,6 +6334,61 @@ namespace attrib::nfsms
 		for (std::string& l : w.out)
 			if (out.empty() || out.back() != l || l.empty() || l[0] == '#') out.push_back(std::move(l));
 		return out;
+	}
+
+	std::vector<sc::Statement> CopiesAsCopyNodes(const Database& before, const Database& db, std::vector<sc::Statement> statements,
+												 const std::map<uint64_t, uint64_t>& copies, bool vltEd)
+	{
+		// Names as a statement writes them: a quoted 0x... is a name, not a key.
+		auto quoted = [](const std::string& n) { return n.size() >= 2 && n.front() == '"' && n.back() == '"'; };
+		auto keyOf = [&](const std::string& n) { return quoted(n) ? StringHash32(n.substr(1, n.size() - 2)) : KeyOf(n); };
+		auto nameText = [&](uint32_t key)
+		{
+			std::string t = db.names().format(key);
+			if (db.names().find(key) && IsHex(t)) t = "\"" + t + "\"";
+			return t;
+		};
+		const uint32_t kCollectionName = StringHash32("CollectionName");
+		for (sc::Statement& s : statements)
+		{
+			if (s.kind != K::Collection) continue;
+			const uint32_t cls = keyOf(s.target.cls), key = keyOf(s.target.name);
+			const auto it = copies.find((uint64_t(cls) << 32) | key);
+			if (it == copies.end() || uint32_t(it->second >> 32) != cls) continue;
+			const uint32_t fromKey = uint32_t(it->second);
+			const Collection* copy = db.findCollection(cls, key);
+			const Database* fromDb = &before;
+			const Collection* from = before.findCollection(cls, fromKey);
+			if (!from)
+			{
+				fromDb = &db;
+				from = db.findCollection(cls, fromKey);
+			}
+			if (!copy || !from || fromKey == key) continue;
+			const bool otherVault = copy->vault && from->vault && copy->vault->name != from->vault->name;
+			if (vltEd && otherVault && cls != StringHash32("gameplay")) continue;
+			sc::Statement cr;
+			cr.kind = K::Create;
+			cr.pos = s.pos;
+			cr.target = s.target;
+			cr.hasFrom = true;
+			cr.from.cls = s.target.cls;
+			cr.from.name = nameText(fromKey);
+			cr.hasUnder = s.hasUnder;
+			cr.under = s.under;
+			cr.vault = s.vault;
+			const FieldDef* cn = copy->cls ? copy->cls->field(kCollectionName) : nullptr;
+			const std::string* known = db.names().find(key);
+			for (sc::Statement& b : sc::DiffValues(*fromDb, *from, db, *copy, false).body)
+			{
+				const bool named = b.kind == K::Set && b.path.steps.empty() && keyOf(b.path.field) == kCollectionName && b.value &&
+					b.value->kind == sc::Value::Kind::String && known && b.value->text == *known;
+				if (named && cn && (!vltEd || cn->inLayout())) continue;
+				cr.body.push_back(std::move(b));
+			}
+			s = std::move(cr);
+		}
+		return statements;
 	}
 
 } // namespace attrib::nfsms

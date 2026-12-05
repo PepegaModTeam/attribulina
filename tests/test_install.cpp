@@ -389,7 +389,7 @@ TEST("installer: an nfsms mod runs NFS-VltEd compatible with the setup's choices
     fs::remove_all(root);
 }
 
-TEST("installer: Advanced Options' NFS-VltEd compatible switch is on by default, kept in mod_installer.ini, and an nfsms mod reads by it") {
+TEST("installer: the NFS-VltEd compatible switch under the mod's path is on by default, kept in mod_installer.ini, and an nfsms mod reads by it") {
     const fs::path root = MakeGame("attribulina_installer_vlted");
     const fs::path game = root / "game", global = game / "GLOBAL", mod = root / "Kit.nfsms";
     // PartArrayIndex is VaultLib's name (OGVI mode) for the part NFS-VltEd calls Unk.
@@ -420,16 +420,18 @@ TEST("installer: Advanced Options' NFS-VltEd compatible switch is on by default,
     }
     CHECK(Get(global / "ATTRIBUTES.BIN", "presetride/player_d_day", "Parts").find("mPartArrayIndex = 7") == std::string::npos);
     {
-        // Off in Advanced Options, before a mod is chosen: OGVI mode takes VaultLib's names.
+        // Off on the first page, before a mod is chosen: OGVI mode takes VaultLib's names.
         Session s(PathsIn(root));
-        CHECK(s.click("Advanced Options"));
-        CHECK(s.drawn("NFS-VltEd compatible"));
+        CHECK(s.inst.step() == Step::Mod);
+        CHECK(s.onScreen("NFS-VltEd compatible"));
+        // Under the mod's path, above the game's part.
+        const test::ProbeItem* path = test::UiProbe::get().find("##mod");
+        const test::ProbeItem* box = test::UiProbe::get().find("NFS-VltEd compatible");
+        CHECK(path && box && box->rect.Min.y >= path->rect.Max.y);
         CHECK(s.click("NFS-VltEd compatible"));
         CHECK(!s.inst.vltEd());
         CHECK(ReadText(root / "user" / installer::kSettingsFileName).find("NfsmsVltEd=0\n") != std::string::npos);
         CHECK(s.inst.trackMods()); // the other switch stays as it was
-        s.imgui.key([&]() { s.inst.frame(); }, ImGuiKey_Escape); // closes the popup
-        s.frames(1);
         install(s);
         CHECK(s.inst.outcome() == Outcome::Succeeded);
         CHECK(s.logText().find("  run in OGVI mode, as OGVI runs it (NFS-VltEd compatible is off)\n") != std::string::npos);
