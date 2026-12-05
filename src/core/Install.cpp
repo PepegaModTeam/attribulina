@@ -403,7 +403,7 @@ namespace attrib::install
 
 	// ------------------------------------------------------------------ packs ---
 
-	void LoadPacks(Database& db, const std::string& path, std::vector<std::string>& movedFrom)
+	void LoadPacks(Database& db, const std::string& path, std::vector<std::string>& movedFrom, std::vector<std::string>* notes)
 	{
 		std::error_code ec;
 		const fs::path p = FromUtf8(path);
@@ -411,7 +411,13 @@ namespace attrib::install
 		{
 			for (const FolderFile& f : FolderPacks(path))
 			{
-				if (!f.skipped.empty()) continue;
+				if (!f.skipped.empty())
+				{
+					if (notes && (f.copies >= 0 || f.database))
+						notes->push_back("Skipped " + ToUtf8(FromUtf8(f.path).filename()) + ": " + (f.copies >= 0 ? "it " : "") + f.skipped +
+							(f.copies >= 0 ? ". The game loads one file of each name: move the copies out of the folder." : "."));
+					continue;
+				}
 				LoadedPack& pk = db.loadPack(f.path);
 				// OGVI's save of a World event vault, beside attributes.bin: saved
 				// to gc.vaults as the game's event vault file, its own file removed.

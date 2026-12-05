@@ -76,6 +76,22 @@ namespace app
 			return n ? " and the " + std::to_string(n) + " collection" + (n == 1 ? "" : "s") + " under it" : std::string();
 		}
 
+		// "3 pvehicle collections", or "3 collections" of several classes.
+		std::string Several(const KeyNames& names, const std::vector<Collection*>& cs)
+		{
+			const bool one = std::all_of(cs.begin(), cs.end(), [&](const Collection* c) { return c->cls == cs.front()->cls; });
+			return std::to_string(cs.size()) + (one && !cs.empty() ? " " + names.format(cs.front()->classKey) : std::string()) + " collections";
+		}
+
+		// Those of `cs` not under another of them.
+		std::vector<Collection*> Topmost(const std::vector<Collection*>& cs)
+		{
+			std::vector<Collection*> out;
+			for (Collection* c : cs)
+				if (std::none_of(cs.begin(), cs.end(), [&](const Collection* o) { return o != c && IsUnder(c, o); })) out.push_back(c);
+			return out;
+		}
+
 		// Clipboard text compared the way another program may have stored it.
 		std::string WithoutCR(std::string s)
 		{
@@ -173,9 +189,21 @@ namespace app
 
 	bool App::copyCollection(Collection* c, bool withChildren, bool cut)
 	{
-		if (!db_ || !c) return false;
+		return c && copyCollections({ c }, withChildren, cut);
+	}
+
+	bool App::copyCollections(const std::vector<Collection*>& roots, bool withChildren, bool cut)
+	{
+		if (!db_ || roots.empty()) return false;
+		const KeyNames& names = db_->names();
+		if (std::any_of(roots.begin(), roots.end(), [&](const Collection* c) { return c->cls != roots.front()->cls; }))
+		{
+			log(LogLevel::Warning, std::string(cut ? "Cut" : "Copy") + " takes collections of one class at a time, and these are of "
+				"several. Add to Script takes them all.");
+			return false;
+		}
 		// A cut carries everything under it: another window pastes it as a copy.
-		Clip clip = CopyCollections(*db_, { c }, withChildren || cut);
+		Clip clip = CopyCollections(*db_, std::vector<const Collection*>(roots.begin(), roots.end()), withChildren || cut);
 		clip.source = instanceId_;
 		clip.cut = cut;
 		clip.origin = databaseFolder();
@@ -186,14 +214,101 @@ namespace app
 		if (cut)
 		{
 			std::vector<Collection*> all;
-			Subtree(c, all);
+			for (Collection* c : roots) Subtree(c, all);
 			for (Collection* x : all) cut_.insert(Id(x));
 			cutText_ = WithoutCR(text);
 			cutCheckAt_ = ImGui::GetTime() + 1.0;
 		}
-		log(LogLevel::Info, std::string(cut ? "Cut " : "Copied ") + Label(db_->names(), c) + Under(clip.collections.size() - 1) +
-			(cut ? ". Paste it where it should go." : ""));
+		const std::string what = roots.size() == 1 ? Label(names, roots.front()) + Under(clip.collections.size() - 1)
+			: Several(names, roots) + (clip.collections.size() > roots.size()
+				? " and the " + std::to_string(clip.collections.size() - roots.size()) + " under them" : std::string());
+		log(LogLevel::Info, std::string(cut ? "Cut " : "Copied ") + what + (cut ? ". Paste it where it should go." : ""));
 		return true;
+	}
+
+	// ---------------------------------------------------------------- picks ---
+
+	bool App::isPicked(const Collection* c) const
+	{
+		return c && picked_.count(Id(c));
+	}
+
+	void App::clearPicks()
+	{
+		picked_.clear();
+	}
+
+	std::vector<Collection*> App::pickedCollections() const
+	{
+		std::vector<Collection*> out;
+		if (!db_) return out;
+		std::unordered_set<uint64_t> placed;
+		for (const uint64_t id : treeOrder_)
+			if (picked_.count(id) && placed.insert(id).second)
+				if (Collection* c = db_->findCollection(uint32_t(id >> 32), uint32_t(id))) out.push_back(c);
+		// Picked in a branch closed since: parents first.
+		std::vector<Collection*> rest;
+		for (const uint64_t id : picked_)
+			if (!placed.count(id))
+				if (Collection* c = db_->findCollection(uint32_t(id >> 32), uint32_t(id))) rest.push_back(c);
+		auto depth = [](const Collection* c)
+		{
+			size_t d = 0;
+			for (const Collection* p = c->parent; p; p = p->parent) ++d;
+			return d;
+		};
+		std::sort(rest.begin(), rest.end(), [&](const Collection* a, const Collection* b)
+		{
+			return depth(a) != depth(b) ? depth(a) < depth(b) : Id(a) < Id(b);
+		});
+		out.insert(out.end(), rest.begin(), rest.end());
+		return out;
+	}
+
+	App::EditTarget App::withPicks(EditTarget t) const
+	{
+		if (!t.classTree || !t.collection || picked_.size() < 2) return t;
+		t.many = pickedCollections();
+		if (t.many.size() < 2) t.many.clear();
+		return t;
+	}
+
+	void App::pickClick(Collection* c, bool toggle, bool run)
+	{
+		const uint64_t id = Id(c);
+		const bool shown = std::find(treeOrder_.begin(), treeOrder_.end(), id) != treeOrder_.end();
+		if (run)
+		{
+			// From the last one clicked (else the open one) to this one, as the tree shows them.
+			const uint64_t from = pickAnchor_ ? pickAnchor_ : selected_ ? Id(selected_) : id;
+			auto a = std::find(treeOrder_.begin(), treeOrder_.end(), from);
+			auto b = std::find(treeOrder_.begin(), treeOrder_.end(), id);
+			if (!toggle) picked_.clear();
+			if (a == treeOrder_.end() || !shown)
+			{
+				picked_.insert(id);
+				pickAnchor_ = id;
+				return;
+			}
+			if (a > b) std::swap(a, b);
+			for (auto it = a; it <= b; ++it) picked_.insert(*it);
+			return;
+		}
+		// The first Ctrl+click picks the open collection too, when the tree shows it.
+		if (picked_.empty() && selected_ && selected_ != c &&
+			std::find(treeOrder_.begin(), treeOrder_.end(), Id(selected_)) != treeOrder_.end())
+			picked_.insert(Id(selected_));
+		if (!picked_.erase(id)) picked_.insert(id);
+		pickAnchor_ = id;
+	}
+
+	std::vector<Collection*> App::pendingCollections() const
+	{
+		std::vector<Collection*> out;
+		if (!db_) return out;
+		for (const uint64_t id : pendingMany_)
+			if (Collection* c = db_->findCollection(uint32_t(id >> 32), uint32_t(id))) out.push_back(c);
+		return out;
 	}
 
 	const Clip* App::clipboardClip()
@@ -375,7 +490,7 @@ namespace app
 
 	App::EditTarget App::editTarget() const
 	{
-		if (lastPanel_ == Panel::Explorer && !explorerTarget_.empty()) return explorerTarget_;
+		if (lastPanel_ == Panel::Explorer && !explorerTarget_.empty()) return withPicks(explorerTarget_);
 		return targetFor(selected_, nullptr);
 	}
 
@@ -387,11 +502,17 @@ namespace app
 
 	void App::commandCopy(const EditTarget& t, bool withChildren)
 	{
-		if (t.collection) copyCollection(t.collection, withChildren && t.kind == EditTarget::Kind::Plain, false);
+		if (!t.many.empty()) copyCollections(t.many, withChildren, false);
+		else if (t.collection) copyCollection(t.collection, withChildren && t.kind == EditTarget::Kind::Plain, false);
 	}
 
 	void App::commandCut(const EditTarget& t)
 	{
+		if (!t.many.empty())
+		{
+			copyCollections(t.many, true, true);
+			return;
+		}
 		if (!t.collection) return;
 		if (t.kind != EditTarget::Kind::Plain)
 		{
@@ -422,6 +543,18 @@ namespace app
 
 	void App::commandDuplicate(const EditTarget& t)
 	{
+		if (!t.many.empty())
+		{
+			// Each next to itself; the copies are picked then.
+			nameAction("Duplicate " + Several(db_->names(), t.many));
+			std::vector<Collection*> made;
+			for (Collection* c : t.many)
+				if (Collection* n = copyHere(c, c->parent, false)) made.push_back(n);
+			clearPicks();
+			for (Collection* n : made) picked_.insert(Id(n));
+			if (!made.empty()) pickAnchor_ = Id(made.back());
+			return;
+		}
 		if (!t.collection) return;
 		if (t.kind == EditTarget::Kind::Plain) duplicate(t.collection);
 		else if (t.kind == EditTarget::Kind::Element) requestGameplayDuplicate(t.collection);
@@ -429,6 +562,13 @@ namespace app
 
 	void App::commandDelete(const EditTarget& t)
 	{
+		if (!t.many.empty())
+		{
+			pendingMany_.clear();
+			for (Collection* c : Topmost(t.many)) pendingMany_.push_back(Id(c));
+			request(Pending::Delete, t.many.front());
+			return;
+		}
 		if (!t.collection) return;
 		if (t.kind == EditTarget::Kind::Plain) request(Pending::Delete, t.collection);
 		else if (t.kind == EditTarget::Kind::Element) request(Pending::GameplayDelete, t.collection);
@@ -477,6 +617,11 @@ namespace app
 
 	void App::drawEditItems(const EditTarget& t)
 	{
+		if (!t.many.empty())
+		{
+			drawManyItems(t);
+			return;
+		}
 		using Kind = EditTarget::Kind;
 		Collection* c = t.collection;
 		const bool plain = t.kind == Kind::Plain;
@@ -542,8 +687,78 @@ namespace app
 		}
 	}
 
+	void App::drawManyItems(const EditTarget& t)
+	{
+		const std::vector<Collection*>& many = t.many;
+		const bool oneClass = std::all_of(many.begin(), many.end(), [&](const Collection* c) { return c->cls == many.front()->cls; });
+		const bool children = std::any_of(many.begin(), many.end(), [](const Collection* c) { return !c->children.empty(); });
+		const char* oneClassTip = "Cut, Copy and Paste take collections of one class at a time. Add to Script takes them all.";
+		if (ImGui::MenuItem("Cut", "Ctrl+X", false, oneClass)) commandCut(t);
+		if (!oneClass) ImGui::SetItemTooltip("%s", oneClassTip);
+		if (ImGui::MenuItem("Copy", "Ctrl+C", false, oneClass)) commandCopy(t, false);
+		if (!oneClass) ImGui::SetItemTooltip("%s", oneClassTip);
+		if (ImGui::MenuItem("Copy with Children", "Ctrl+Shift+C", false, oneClass && children)) commandCopy(t, true);
+		if (ImGui::MenuItem("Duplicate", "Ctrl+D")) commandDuplicate(t);
+		ImGui::SetItemTooltip("Each one next to itself, with a free name");
+		if (ImGui::MenuItem("Delete...", "Del")) commandDelete(t);
+		ImGui::Separator();
+		if (ImGui::MenuItem("Move to Vault..."))
+		{
+			pendingMany_.clear();
+			for (Collection* c : many) pendingMany_.push_back(Id(c));
+			request(Pending::MoveToVault, many.front());
+			pendingVault_ = many.front()->vault;
+		}
+		if (db_)
+		{
+			if (ImGui::BeginMenu("Add to Script"))
+			{
+				drawAddToScriptItems(t, false);
+				ImGui::EndMenu();
+			}
+			const std::string no = nfsmsUnavailable();
+			if (ImGui::BeginMenu("Add to Script (nfsms)", no.empty()))
+			{
+				drawAddToScriptItems(t, true);
+				ImGui::EndMenu();
+			}
+			if (!no.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s.", no.c_str());
+		}
+		ImGui::Separator();
+		auto lines = [&](bool keys)
+		{
+			std::string text;
+			for (const Collection* c : many)
+			{
+				char b[16];
+				std::snprintf(b, sizeof(b), "0x%08X", c->key);
+				text += (keys ? std::string(b) : db_->names().format(c->key)) + "\n";
+			}
+			ImGui::SetClipboardText(text.c_str());
+		};
+		if (ImGui::MenuItem("Copy Names")) lines(false);
+		if (ImGui::MenuItem("Copy Keys")) lines(true);
+	}
+
 	void App::drawAddToScriptItems(const EditTarget& t, bool nfsms)
 	{
+		if (!t.many.empty())
+		{
+			script::ExportSettings values;
+			values.editOnly = true;
+			const std::vector<Collection*> top = Topmost(t.many);
+			if (ImGui::MenuItem(("These " + std::to_string(t.many.size()) + " Collections").c_str()))
+				addCollectionsToScript(t.many, false, {}, nfsms);
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each one as This Collection writes it");
+			if (nfsms && ImGui::MenuItem("Their Values")) addCollectionsToScript(t.many, false, values, true);
+			if (nfsms && ImGui::IsItemHovered())
+				ImGui::SetTooltip("Each one's own values as update_field lines, without add_node or add_field: for a\n"
+								  "database where the collections are already there with these fields.");
+			if (ImGui::MenuItem("With Everything Under Them", nullptr, false,
+				std::any_of(t.many.begin(), t.many.end(), [](const Collection* c) { return !c->children.empty(); })))
+				addCollectionsToScript(top, true, {}, nfsms);
+			return;
+		}
 		using Kind = EditTarget::Kind;
 		Collection* c = t.collection;
 		// nfsms can't make a collection only where it's missing: these write
@@ -611,7 +826,8 @@ namespace app
 		ImGui::Separator();
 		const EditTarget t = db_ ? editTarget() : EditTarget{};
 		// What the commands act on.
-		if (t.collection) ImGui::TextDisabled("%s", Label(db_->names(), t.collection).c_str());
+		if (!t.many.empty()) ImGui::TextDisabled("%s (picked)", Several(db_->names(), t.many).c_str());
+		else if (t.collection) ImGui::TextDisabled("%s", Label(db_->names(), t.collection).c_str());
 		else if (t.cls) ImGui::TextDisabled("class %s", db_->names().format(t.cls->key).c_str());
 		else ImGui::TextDisabled("Nothing selected");
 		ImGui::Separator();
@@ -718,7 +934,7 @@ namespace app
 
 	void App::explorerShortcuts()
 	{
-		const EditTarget t = explorerFocus_;
+		const EditTarget t = withPicks(explorerFocus_);
 		auto pressed = [](ImGuiKeyChord chord)
 		{
 			return ImGui::Shortcut(chord, ImGuiInputFlags_RouteFocused);
@@ -730,6 +946,7 @@ namespace app
 			treeToggle_ = treeFocus_;
 			treeToggleFrame_ = ImGui::GetFrameCount();
 		}
+		if (!picked_.empty() && pressed(ImGuiKey_Escape)) clearPicks();
 		if (t.empty()) return;
 		if (pressed(ImGuiMod_Ctrl | ImGuiKey_C)) commandCopy(t, false);
 		if (pressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_C)) commandCopy(t, true);
@@ -750,7 +967,8 @@ namespace app
 		if (!ImGui::BeginDragDropSource()) return;
 		const uint64_t id = Id(c);
 		ImGui::SetDragDropPayload(kPayload, &id, sizeof(id));
-		ImGui::TextUnformatted(Label(db_->names(), c).c_str());
+		const std::vector<Collection*> picks = isPicked(c) && picked_.size() > 1 ? pickedCollections() : std::vector<Collection*>{};
+		ImGui::TextUnformatted(picks.size() > 1 ? Several(db_->names(), picks).c_str() : Label(db_->names(), c).c_str());
 		ImGui::TextDisabled("Drop it on a collection of its class, or on the class");
 		ImGui::EndDragDropSource();
 	}
@@ -793,9 +1011,41 @@ namespace app
 		}
 		const KeyNames& names = db_->names();
 		Collection* parent = dropParent_;
+		const std::string where = parent ? "under " + names.format(parent->key) : "to the root of " + names.format(dropClass_->key);
+		// Picked collections go together, those of the class they are dropped on.
+		std::vector<Collection*> group;
+		if (isPicked(src) && picked_.size() > 1)
+			for (Collection* c : Topmost(pickedCollections()))
+				if (c->cls == dropClass_ && c != parent && !(parent && IsUnder(parent, c))) group.push_back(c);
+		if (group.size() > 1)
+		{
+			const std::string what = Several(names, group);
+			ImGui::TextDisabled("%s", what.c_str());
+			ImGui::Separator();
+			if (ImGui::MenuItem(("Move " + where).c_str()))
+			{
+				nameAction("Move " + what);
+				for (Collection* c : group)
+					if (c->parent != parent || (!parent && c->parentKey)) moveCollection(c, parent);
+			}
+			for (const bool withChildren : {false, true})
+			{
+				if (withChildren && std::none_of(group.begin(), group.end(), [](const Collection* c) { return !c->children.empty(); })) continue;
+				if (!ImGui::MenuItem(((withChildren ? "Copy with Children " : "Copy ") + where).c_str())) continue;
+				nameAction("Copy " + what);
+				std::vector<Collection*> made;
+				for (Collection* c : group)
+					if (Collection* n = copyHere(c, parent, withChildren)) made.push_back(n);
+				clearPicks();
+				for (Collection* n : made) picked_.insert(Id(n));
+			}
+			ImGui::Separator();
+			ImGui::MenuItem("Cancel");
+			ImGui::EndPopup();
+			return;
+		}
 		ImGui::TextDisabled("%s", Label(names, src).c_str());
 		ImGui::Separator();
-		const std::string where = parent ? "under " + names.format(parent->key) : "to the root of " + names.format(dropClass_->key);
 		const bool there = parent == src->parent && (parent || !src->parentKey);
 		if (ImGui::MenuItem(("Move " + where).c_str(), nullptr, false, !there) && moveCollection(src, parent)) select(src, true);
 		if (ImGui::MenuItem(("Copy " + where).c_str())) copyHere(src, parent, false);
@@ -819,6 +1069,7 @@ namespace app
 		{
 			pending_ = Pending::None;
 			pendingTarget_ = nullptr;
+			pendingMany_.clear();
 			ImGui::CloseCurrentPopup();
 		};
 
@@ -990,6 +1241,7 @@ namespace app
 		if (begin("Move to Vault"))
 		{
 			Collection* c = pendingTarget_;
+			const std::vector<Collection*> many = pendingCollections();
 			if (!c || !db_)
 			{
 				done();
@@ -997,8 +1249,16 @@ namespace app
 			else
 			{
 				const KeyNames& names = db_->names();
-				ImGui::Text("Move %s to another vault", Label(names, c).c_str());
-				ImGui::TextDisabled("The vault decides which file it is saved in. Its children stay where they are.");
+				if (many.size() > 1)
+				{
+					ImGui::Text("Move %s to another vault", Several(names, many).c_str());
+					ImGui::TextDisabled("The vault decides which file they are saved in. Their children stay where they are.");
+				}
+				else
+				{
+					ImGui::Text("Move %s to another vault", Label(names, c).c_str());
+					ImGui::TextDisabled("The vault decides which file it is saved in. Its children stay where they are.");
+				}
 				auto vaultLabel = [](const Vault* v)
 				{
 					return ToUtf8(FromUtf8(v->pack->path).filename()) + ": " + v->name;
@@ -1014,24 +1274,30 @@ namespace app
 						}
 					ImGui::EndCombo();
 				}
-				const bool ok = pendingVault_ && pendingVault_ != c->vault;
+				const std::vector<Collection*> moving = many.size() > 1 ? many : std::vector<Collection*>{ c };
+				const bool ok = pendingVault_ &&
+					std::any_of(moving.begin(), moving.end(), [&](const Collection* m) { return m->vault != pendingVault_; });
 				ImGui::BeginDisabled(!ok);
 				if (ImGui::Button("Move"))
 				{
-					try
+					nameAction("Move " + (moving.size() > 1 ? Several(names, moving) : names.format(c->key)) + " to vault " + pendingVault_->name);
+					for (Collection* m : moving)
 					{
-						const std::string from = c->vault->name;
-						nameAction("Move " + names.format(c->key) + " to vault " + pendingVault_->name);
-						markDirty(c); // the file it leaves
-						CollectionEditor(*db_).moveToVault(*c, *pendingVault_);
-						markDirty(c);
-						structureChanged();
-						log(LogLevel::Info, "Moved " + Label(names, c) + " from vault " + from + " to " + c->vault->name);
+						if (m->vault == pendingVault_) continue;
+						try
+						{
+							const std::string from = m->vault->name;
+							markDirty(m); // the file it leaves
+							CollectionEditor(*db_).moveToVault(*m, *pendingVault_);
+							markDirty(m);
+							log(LogLevel::Info, "Moved " + Label(names, m) + " from vault " + from + " to " + m->vault->name);
+						}
+						catch (const std::exception& e)
+						{
+							log(LogLevel::Error, e.what());
+						}
 					}
-					catch (const std::exception& e)
-					{
-						log(LogLevel::Error, e.what());
-					}
+					structureChanged();
 					done();
 				}
 				ImGui::EndDisabled();

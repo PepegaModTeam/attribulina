@@ -14,6 +14,7 @@
 #include "core/ClassDesign.h"
 #include "core/Clip.h"
 #include "core/Edit.h"
+#include "core/Folder.h"
 #include "core/GenHeader.h"
 #include "core/MemoryFile.h"
 #include "core/Database.h"
@@ -263,6 +264,21 @@ namespace app
 		// another window can paste it. A cut is a move: pasting it in this window
 		// puts the collection under the paste target; another window pastes a copy.
 		bool copyCollection(attrib::Collection* c, bool withChildren, bool cut);
+		// Several collections of one class (the Classes tree's picks), parents first.
+		bool copyCollections(const std::vector<attrib::Collection*>& roots, bool withChildren, bool cut);
+
+		// Collections picked in the Classes tree (Ctrl+click toggles one,
+		// Shift+click takes the run from the last one clicked, Escape or a plain
+		// click drops them). While two or more are picked, the Explorer's edit
+		// commands act on all of them (EditTarget::many).
+		size_t pickedCount() const
+		{
+			return picked_.size();
+		}
+		bool isPicked(const attrib::Collection* c) const;
+		void clearPicks();
+		// The picked collections in the order the tree shows them, then those it doesn't.
+		std::vector<attrib::Collection*> pickedCollections() const;
 		// Pastes next to `target` (its parent's child), as its child (asChild),
 		// or with no target as a root collection of `cls`. False with a log line
 		// saying why when nothing was pasted.
@@ -515,6 +531,14 @@ namespace app
 			{
 				Plain, Element, Template
 			} kind = Kind::Plain;
+			// The collections picked in the Classes tree, when two or more are
+			// and the item is one of that tree's: the commands take them all.
+			std::vector<attrib::Collection*> many;
+			bool classTree = false; // the item is in the Classes tree
+			EditTarget() = default;
+			EditTarget(attrib::Collection* c, attrib::ClassDef* k, Kind kd = Kind::Plain) : collection(c), cls(k), kind(kd)
+			{
+			}
 			bool empty() const
 			{
 				return !collection && !cls;
@@ -744,6 +768,21 @@ namespace app
 		std::string nfsmsUnavailable() const; // why nfsms can't run on this database, or ""
 		bool openFile(const std::string& path);
 		bool openFolder(const std::string& path);
+		// Files of a folder that hold the same vaults (a copy of FE_ATTRIB.BIN
+		// beside it): which of each group to load, asked in the "Files Holding
+		// the Same Vaults" prompt (drawCopiesPrompt), kept for File > Reload, and
+		// asked again when the folder is opened anew.
+		struct CopyChoice
+		{
+			std::string path; // the file loading
+			bool all = false; // every file of its group, merged
+		};
+		std::vector<CopyChoice> copyChoices_;
+		std::string copyChoicesFor_;       // the folder (NormalPath) they are for
+		std::string copyFolder_;           // the folder the prompt is about
+		std::vector<attrib::FolderFile> copyFiles_; // its files (FolderPacks)
+		std::vector<int> copyPick_;        // per group: a file of it, or its size for all of them
+		void drawCopiesPrompt();
 		void checkPackTwin(attrib::LoadedPack& pk);
 		// Logs the memory files beside a pack that hold a copy of it (or of its
 		// twin), and whether the copy is the file.
@@ -775,7 +814,7 @@ namespace app
 		void drawFilteredList();
 		// treeNode: the collection's node in a tree (0 for a list row), and whether it is open.
 		void classContextMenu(attrib::ClassDef* cls, ImGuiID treeNode, bool open);
-		void collectionContextMenu(attrib::Collection* c, ImGuiID treeNode = 0, bool open = false);
+		void collectionContextMenu(attrib::Collection* c, ImGuiID treeNode = 0, bool open = false, bool classTree = false);
 		// Expand All / Collapse All. A node's open state lives in its window's
 		// storage under the id its ID stack gives it, so a request is applied
 		// where the node is drawn next frame (takeTreeToggle), and the walks below
@@ -900,6 +939,19 @@ namespace app
 		void drawEditItems(const EditTarget& t);
 		// The items of Add to Script, or with `nfsms` of Add to Script (nfsms).
 		void drawAddToScriptItems(const EditTarget& t, bool nfsms);
+		// The edit commands for several picked collections (t.many).
+		void drawManyItems(const EditTarget& t);
+		// `t` with the Classes tree's picks, when it is that tree's item.
+		EditTarget withPicks(EditTarget t) const;
+		// A click on a collection of the Classes tree with Ctrl (toggle) or Shift (a run).
+		void pickClick(attrib::Collection* c, bool toggle, bool run);
+		std::unordered_set<uint64_t> picked_; // class << 32 | key
+		uint64_t pickAnchor_ = 0;             // where a Shift+click run starts
+		// The collections the Classes tree drew, in order: last frame's, and this frame's so far.
+		std::vector<uint64_t> treeOrder_, treeOrderNext_;
+		// The collections a prompt acts on, when several (Delete, Move to Vault).
+		std::vector<uint64_t> pendingMany_;
+		std::vector<attrib::Collection*> pendingCollections() const;
 		void globalShortcuts();
 		void switchTab(int delta);
 		// The Explorer's Ctrl+C, Delete, F2, ... on the focused item. Only while
@@ -980,6 +1032,11 @@ namespace app
 		// Search panel (AppSearch.cpp).
 		void drawSearch();
 		void openSearch();
+		// View > Key Hasher (AppSearch.cpp): text to its hashes, and a key in hex
+		// to the names known for it and what in the database has it.
+		void drawKeyHasher();
+		bool showHasher_ = false;
+		std::string hashText_, hashLookup_;
 		void findReferences(uint32_t classKey, uint32_t key);
 		// Opens the class's node in the Explorer's Classes tree and scrolls to it.
 		void revealClass(attrib::ClassDef* cls);
@@ -991,7 +1048,8 @@ namespace app
 			None, NewChild, Rename, Delete, ConfirmClose, ConfirmCloseAll, ConfirmReload, ConfirmReplace, About,
 			GameplayNew, GameplayDuplicate, GameplayDelete, NewState, NewHandler, DeleteHandler, MoveToVault,
 			ApplyScript, ExportChanges, ExportFields, NfsmsSetup, ChooseTarget, DeleteClass,
-			NewVault, RenameVault, DeleteVault, NewEventVault, UnloadPack, UninstallMod, ForgetMod, ModConflicts
+			NewVault, RenameVault, DeleteVault, NewEventVault, UnloadPack, UninstallMod, ForgetMod, ModConflicts,
+			ChooseCopies
 		};
 		void request(Pending p, attrib::Collection* target = nullptr);
 		void requestNew(attrib::ClassDef* cls, attrib::Collection* parent);
@@ -1270,6 +1328,11 @@ namespace app
 		std::unordered_map<const attrib::ClassDef*, std::vector<attrib::Collection*>> sortedRoots_;
 		std::unordered_map<const attrib::Collection*, std::vector<attrib::Collection*>> sortedChildren_;
 		std::unordered_map<const attrib::Collection*, size_t> underCount_; // collections under each one with children
+		// A collection of the same class and key as one loaded before it (files
+		// holding the same vaults, merged): which one it is, from 1. The tree
+		// gives it an id of its own (nodeId).
+		std::unordered_map<const attrib::Collection*, uint32_t> duplicateOf_;
+		const void* nodeId(const attrib::Collection* c) const;
 		std::unordered_map<const attrib::ClassDef*, std::vector<const attrib::FieldDef*>> sortedFields_;
 		std::unique_ptr<attrib::GameplayModel> gameplay_;
 		// car_paint_swatch/swatch's colours (Paint.h), read again with the caches

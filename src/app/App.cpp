@@ -598,6 +598,8 @@ namespace app
 
 	bool App::open(const std::string& path)
 	{
+		// A folder opened anew asks again which of its copies to load.
+		if (std::error_code ec; fs::is_directory(FromUtf8(path), ec)) copyChoicesFor_.clear();
 		if (std::optional<std::string> why = conflictWith(path))
 		{
 			pendingPath_ = path;
@@ -606,7 +608,7 @@ namespace app
 			log(LogLevel::Info, *why + " Asking before closing it.");
 			return false;
 		}
-		if (pending_ == Pending::ChooseTarget)
+		if (pending_ == Pending::ChooseTarget || pending_ == Pending::ChooseCopies)
 		{
 			// More dropped files: they join the database the prompt opens.
 			queuedOpens_.push_back(path);
@@ -996,13 +998,57 @@ namespace app
 			log(LogLevel::Error, std::string(e.what()));
 			return false;
 		}
+		// Files holding the same vaults: which to load is the user's (Reload keeps the choice).
+		const size_t groups = CopyGroups(files).size();
+		if (groups)
+		{
+			bool chosen = copyChoicesFor_ == NormalPath(path);
+			for (size_t g = 0; g < groups && chosen; ++g)
+			{
+				const std::vector<size_t> group = CopyGroups(files)[g];
+				const auto c = std::find_if(copyChoices_.begin(), copyChoices_.end(), [&](const CopyChoice& c)
+				{
+					return std::any_of(group.begin(), group.end(), [&](size_t i) { return SameFile(files[i].path, c.path); });
+				});
+				if (c == copyChoices_.end())
+				{
+					chosen = false;
+					break;
+				}
+				for (size_t i : group)
+					if (SameFile(files[i].path, c->path)) ChooseCopy(files, i, c->all);
+			}
+			if (!chosen)
+			{
+				copyFolder_ = path;
+				copyFiles_ = files;
+				copyPick_.clear();
+				for (const std::vector<size_t>& group : CopyGroups(files))
+				{
+					int pick = 0;
+					for (size_t k = 0; k < group.size(); ++k)
+						if (files[group[k]].skipped.empty())
+						{
+							pick = int(k);
+							break;
+						}
+					copyPick_.push_back(pick);
+				}
+				request(Pending::ChooseCopies);
+				log(LogLevel::Warning, path + " holds files with the same vaults as other files there (copies, or backups under another "
+					"name). Asking which to open.");
+				return false;
+			}
+		}
 		bool ok = true;
+		std::vector<std::string> merged;
 		for (const FolderFile& f : files)
 		{
 			if (f.skipped.empty())
 			{
 				const bool opened = openFile(f.path);
 				ok &= opened;
+				if (f.copies >= 0) merged.push_back(ToUtf8(FromUtf8(f.path).filename()));
 				// OGVI's save of a World event vault, beside attributes.bin: it is
 				// saved to gc.vaults as the game's event vault file, and the file it
 				// came from goes with the next save (an entry no pack has).
@@ -1023,12 +1069,136 @@ namespace app
 					break;
 				}
 			}
+			else if (f.copies >= 0)
+			{
+				log(LogLevel::Warning, "Skipped " + ToUtf8(FromUtf8(f.path).filename()) + ": it " + f.skipped + ". The game loads one file "
+					"of each name: move the copies out of the folder.");
+			}
 			else if (f.skipped != "not an attribute pack")
 			{
 				log(LogLevel::Info, "Skipped " + ToUtf8(FromUtf8(f.path).filename()) + ": " + f.skipped);
 			}
 		}
+		// Merged on purpose: the copies of a group that all loaded.
+		for (const std::vector<size_t>& group : CopyGroups(files))
+		{
+			std::string list;
+			size_t loaded = 0;
+			for (size_t i : group)
+				if (files[i].skipped.empty())
+				{
+					list += (list.empty() ? "" : ", ") + ToUtf8(FromUtf8(files[i].path).filename());
+					++loaded;
+				}
+			if (loaded > 1)
+				log(LogLevel::Warning, "Opened " + list + " together, though they hold the same vaults. The game never loads them so. "
+					"Where two hold a collection, the later file's is the one names find.");
+		}
 		return ok;
+	}
+
+	void App::drawCopiesPrompt()
+	{
+		const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+		ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+		if (!ImGui::BeginPopupModal("Files Holding the Same Vaults", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+		auto close = [&]()
+		{
+			pending_ = Pending::None;
+			copyFiles_.clear();
+			ImGui::CloseCurrentPopup();
+		};
+		const std::vector<std::vector<size_t>> groups = CopyGroups(copyFiles_);
+		if (pending_ != Pending::ChooseCopies || groups.size() != copyPick_.size())
+		{
+			close();
+			ImGui::EndPopup();
+			return;
+		}
+		auto name = [&](size_t i) { return ToUtf8(FromUtf8(copyFiles_[i].path).filename()); };
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36);
+		ImGui::TextUnformatted(("Some files in " + copyFolder_ + " hold the same vaults as another file there. The game loads "
+			"one file of each name (attributes.bin, FE_ATTRIB.BIN, cars_vault.bin, gameplay.lzc) and never a copy under "
+			"another name, so pick the file to open from each group.").c_str());
+		ImGui::Spacing();
+		ImGui::TextColored(kWarn, "To stop this question, move the files you don't need out of the folder.");
+		ImGui::PopTextWrapPos();
+		std::vector<std::string> notTheGames;
+		for (size_t g = 0; g < groups.size(); ++g)
+		{
+			const std::vector<size_t>& group = groups[g];
+			ImGui::PushID(int(g));
+			ImGui::Separator();
+			const std::vector<std::string> vaults = SharedVaults(copyFiles_, group);
+			std::string list;
+			for (size_t k = 0; k < vaults.size() && k < 6; ++k) list += (k ? ", " : "") + vaults[k];
+			if (vaults.size() > 6) list += " and " + std::to_string(vaults.size() - 6) + " more";
+			ImGui::Text("%s %s", vaults.size() == 1 ? "Vault" : "Vaults", list.c_str());
+			bool database = false, game = false;
+			for (size_t k = 0; k < group.size(); ++k)
+			{
+				const FolderFile& f = copyFiles_[group[k]];
+				database |= f.database;
+				game |= f.gameFile;
+				const std::string label = name(group[k]) + (f.gameFile ? "  (the file the game loads)" : "");
+				if (app::RadioButton(label.c_str(), copyPick_[g] == int(k))) copyPick_[g] = int(k);
+				ImGui::SetItemTooltip("%s", f.path.c_str());
+				ImGui::SameLine();
+				ImGui::TextDisabled("%s, %s", FileModified(f.path).c_str(), FileSizeText(f.path).c_str());
+			}
+			if (!database)
+			{
+				if (app::RadioButton("All of them, merged (may not work)", copyPick_[g] == int(group.size()))) copyPick_[g] = int(group.size());
+				ImGui::SetItemTooltip("Opens every file of the group as one database, as the editor did before. A collection two files "
+									  "hold shows twice,\nand the later file's is the one names find. Saving writes each file. The "
+									  "game never loads them together.");
+			}
+			else
+			{
+				ImGui::TextDisabled("Only one database file can open: it defines the classes.");
+			}
+			const int pick = copyPick_[g];
+			if (game && pick < int(group.size()) && !copyFiles_[group[size_t(pick)]].gameFile) notTheGames.push_back(name(group[size_t(pick)]));
+			ImGui::PopID();
+		}
+		ImGui::Separator();
+		if (!notTheGames.empty())
+		{
+			std::string list;
+			for (const std::string& n : notTheGames) list += (list.empty() ? "" : ", ") + n;
+			ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36);
+			ImGui::TextColored(kWarn, "%s", ("The game doesn't load " + list + ". Changes saved there reach the game only once the file "
+				"takes the name of the one it copies.").c_str());
+			ImGui::PopTextWrapPos();
+		}
+		if (ImGui::Button("Open"))
+		{
+			copyChoices_.clear();
+			for (size_t g = 0; g < groups.size(); ++g)
+			{
+				const int pick = copyPick_[g];
+				const bool all = pick >= int(groups[g].size());
+				copyChoices_.push_back({ copyFiles_[groups[g][all ? 0 : size_t(pick)]].path, all });
+			}
+			copyChoicesFor_ = NormalPath(copyFolder_);
+			const std::string folder = copyFolder_;
+			close();
+			ImGui::EndPopup();
+			load(folder);
+			const std::vector<std::string> more = std::move(queuedOpens_);
+			queuedOpens_.clear();
+			for (const std::string& q : more) open(q);
+			return;
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape))
+		{
+			log(LogLevel::Info, "Didn't open " + copyFolder_);
+			for (const std::string& q : queuedOpens_) log(LogLevel::Info, "Didn't open " + q);
+			queuedOpens_.clear();
+			close();
+		}
+		ImGui::EndPopup();
 	}
 
 	// The recent files are a file of their own beside the .ini, re-read before
@@ -1486,6 +1656,11 @@ namespace app
 	{
 		db_.reset();
 		openedPaths_.clear();
+		copyChoices_.clear();
+		copyChoicesFor_.clear();
+		picked_.clear();
+		pickAnchor_ = 0;
+		treeOrder_.clear();
 		unloadedPaths_.clear();
 		useFavoritesOf({});
 		treesToReset_ = ~0u;
@@ -1638,6 +1813,7 @@ namespace app
 		if (explorerTarget_.collection == c) explorerTarget_ = {};
 		if (dropSource_ == c || dropParent_ == c) dropSource_ = dropParent_ = nullptr;
 		cut_.erase((uint64_t(c->classKey) << 32) | c->key);
+		picked_.erase((uint64_t(c->classKey) << 32) | c->key);
 		reveal_.erase(c);
 	}
 
@@ -1710,6 +1886,7 @@ namespace app
 		sortedRoots_.clear();
 		sortedChildren_.clear();
 		underCount_.clear();
+		duplicateOf_.clear();
 		sortedFields_.clear();
 		index_.version = ~0ull;
 		gameplay_.reset();
@@ -1729,8 +1906,10 @@ namespace app
 		for (ClassDef* cls : sortedClasses_)
 		{
 			auto& roots = sortedRoots_[cls];
+			std::unordered_map<uint32_t, uint32_t> seen; // key: collections of it so far
 			for (Collection* c : cls->collections)
 			{
+				if (const uint32_t n = seen[c->key]++) duplicateOf_[c] = n;
 				if (!c->parent) roots.push_back(c);
 				if (!c->children.empty())
 				{
@@ -1780,6 +1959,7 @@ namespace app
 		add(showSequence_, "StateGraphBuilder");
 		add(showNfsms_, "NfsmsScript");
 		add(showMods_, "InstalledMods");
+		add(showHasher_, "KeyHasher");
 		return s;
 	}
 
@@ -1799,6 +1979,7 @@ namespace app
 		showSequence_ = has("StateGraphBuilder");
 		showNfsms_ = has("NfsmsScript");
 		showMods_ = has("InstalledMods");
+		showHasher_ = has("KeyHasher");
 		panelsSeen_ = openPanels();
 	}
 
@@ -1839,6 +2020,7 @@ namespace app
 		drawClassDesigner();
 		drawUserLuaWindow();
 		drawModsPanel();
+		drawKeyHasher();
 		if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
 		drawModals();
 		if (typedName_.box && ImGui::GetActiveID() != typedName_.box) commitTypedName();
@@ -2310,6 +2492,10 @@ namespace app
 				if (showSearch_) showSearch_ = false;
 				else openSearch();
 			}
+			ImGui::MenuItem("Key Hasher", nullptr, &showHasher_);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Hashes text as the games do (StringHash32, bStringHash), and looks a key up: the names\n"
+					"known for it and what in the database has it");
 			if (ImGui::MenuItem("Script", nullptr, &showScript_) && showScript_) bringScript_ = true;
 			if (ImGui::MenuItem("Script (nfsms)", nullptr, &showNfsms_) && showNfsms_) bringNfsms_ = true;
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scripts from NFS-VltEd and Attribulator (.nfsms)");
@@ -2403,6 +2589,7 @@ namespace app
 				showClass_ = false;
 				showDemo_ = false;
 				showSequence_ = false;
+				showHasher_ = false;
 			}
 			resetLayout_ = false;
 
@@ -2556,6 +2743,7 @@ namespace app
 	{
 		ImGui::BeginChild("##classes", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
 		resetTree(Tree::Classes);
+		treeOrderNext_.clear();
 		const KeyNames& names = db_->names();
 		const uint64_t walk = cacheVersion_;
 		if (bool all; takeTreeToggleAll(Tree::Classes, all))
@@ -2591,6 +2779,14 @@ namespace app
 		}
 		treeBackgroundMenu(Tree::Classes);
 		ImGui::EndChild();
+		treeOrder_.swap(treeOrderNext_); // what Shift+click runs over
+	}
+
+	const void* App::nodeId(const Collection* c) const
+	{
+		const auto d = duplicateOf_.find(c);
+		if (d == duplicateOf_.end()) return KeyId(c->key);
+		return reinterpret_cast<const void*>((uintptr_t(d->second) << 32) | uintptr_t(c->key));
 	}
 
 	void App::drawCollectionNode(Collection* c)
@@ -2600,8 +2796,11 @@ namespace app
 		const bool leaf = it == sortedChildren_.end();
 		ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_SpanAvailWidth;
 		if (leaf) flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-		if (c == selected_) flags |= ImGuiTreeNodeFlags_Selected;
-		const ImGuiID id = ImGui::GetID(KeyId(c->key));
+		const uint64_t cid = (uint64_t(c->classKey) << 32) | c->key;
+		treeOrderNext_.push_back(cid);
+		// The picked collections when there are any, else the open one.
+		if (picked_.empty() ? c == selected_ : picked_.count(cid) != 0) flags |= ImGuiTreeNodeFlags_Selected;
+		const ImGuiID id = ImGui::GetID(nodeId(c));
 		if (bool to; !leaf && takeTreeToggle(id, to)) setCollectionOpen(c, to);
 		const bool enter = NavEnterOn(id);
 		if (reveal_.count(c) || (enter && !leaf))
@@ -2614,14 +2813,38 @@ namespace app
 		if (cut) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
 		const auto under = view_.countUnder ? underCount_.find(c) : underCount_.end();
 		const bool open = under != underCount_.end()
-			? ImGui::TreeNodeEx(KeyId(c->key), flags, "%s  (%zu)", db_->names().format(c->key).c_str(), under->second)
-			: ImGui::TreeNodeEx(KeyId(c->key), flags, "%s", db_->names().format(c->key).c_str());
+			? ImGui::TreeNodeEx(nodeId(c), flags, "%s  (%zu)", db_->names().format(c->key).c_str(), under->second)
+			: ImGui::TreeNodeEx(nodeId(c), flags, "%s", db_->names().format(c->key).c_str());
 		if (cut) ImGui::PopStyleColor();
-		if ((ImGui::IsItemClicked(ImGuiMouseButton_Left) || ImGui::IsItemClicked(ImGuiMouseButton_Right)) && !ImGui::IsItemToggledOpen())
+		if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen())
+		{
+			// Ctrl picks one more (or drops it), Shift a run; a plain click opens it alone.
+			const ImGuiIO& io = ImGui::GetIO();
+			if (io.KeyCtrl || io.KeyShift)
+			{
+				pickClick(c, io.KeyCtrl, io.KeyShift);
+			}
+			else
+			{
+				clearPicks();
+				pickAnchor_ = cid;
+				select(c);
+			}
+		}
+		else if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !isPicked(c))
+		{
+			// Its menu is for it alone; on a picked one, for all the picks.
+			clearPicks();
+			pickAnchor_ = cid;
 			select(c);
+		}
 		if (enter) openItem(c);
 		linkClicks(c);
-		if (ImGui::IsItemFocused()) explorerFocus_ = { c, c->cls };
+		if (ImGui::IsItemFocused())
+		{
+			explorerFocus_ = { c, c->cls };
+			explorerFocus_.classTree = true;
+		}
 		if (!leaf) noteTreeFocus(id, open);
 		dragSource(c);
 		dropTarget(c, c->cls);
@@ -2630,7 +2853,7 @@ namespace app
 			ImGui::SetScrollHereY(0.4f);
 			scrollToSelection_ = false;
 		}
-		collectionContextMenu(c, leaf ? 0 : id, open);
+		collectionContextMenu(c, leaf ? 0 : id, open, true);
 		if (open && !leaf)
 		{
 			// A drop or a menu command above may have rebuilt sortedChildren_: `it` is gone then.
@@ -2737,15 +2960,29 @@ namespace app
 		ImGui::EndPopup();
 	}
 
-	void App::collectionContextMenu(Collection* c, ImGuiID treeNode, bool open)
+	void App::collectionContextMenu(Collection* c, ImGuiID treeNode, bool open, bool classTree)
 	{
 		if (!ImGui::BeginPopupContextItem()) return;
+		EditTarget t{ c, c->cls };
+		t.classTree = classTree;
+		t = withPicks(t);
+		if (!t.many.empty())
+		{
+			// Every picked collection.
+			ImGui::TextDisabled("%zu picked collections", t.many.size());
+			ImGui::Separator();
+			if (ImGui::MenuItem("Open in New Tabs")) for (Collection* m : t.many) openInNewTab(m, false);
+			ImGui::Separator();
+			drawEditItems(t);
+			ImGui::EndPopup();
+			return;
+		}
 		ImGui::TextDisabled("%s/%s", db_->names().format(c->classKey).c_str(), db_->names().format(c->key).c_str());
 		ImGui::Separator();
 		if (ImGui::MenuItem("Open in New Tab", "Ctrl+Enter")) openInNewTab(c, false);
 		if (treeNode) treeToggleItem(treeNode, open);
 		ImGui::Separator();
-		drawEditItems({ c, c->cls });
+		drawEditItems(t);
 		ImGui::Separator();
 		if (ImGui::MenuItem(isFavorite(c) ? "Remove from Favorites" : "Add to Favorites")) toggleFavorite(c);
 		ImGui::EndPopup();
@@ -2826,7 +3063,7 @@ namespace app
 	{
 		const auto it = sortedChildren_.find(c);
 		if (it == sortedChildren_.end()) return; // a leaf keeps no state
-		const ImGuiID id = ImGui::GetID(KeyId(c->key));
+		const ImGuiID id = ImGui::GetID(nodeId(c));
 		ImGui::TreeNodeSetOpen(id, open);
 		ImGui::PushOverrideID(id);
 		for (Collection* ch : it->second) setCollectionOpen(ch, open);
@@ -4049,10 +4286,12 @@ namespace app
 			case Pending::UninstallMod: id = "Uninstall Mod"; break;
 			case Pending::ForgetMod: id = "Remove Mod from List"; break;
 			case Pending::ModConflicts: id = "Mod Conflicts"; break;
+			case Pending::ChooseCopies: id = "Files Holding the Same Vaults"; break;
 			case Pending::None: break;
 		}
 		if (id && !ImGui::IsPopupOpen(id)) ImGui::OpenPopup(id);
 		drawDeleteClassPrompt();
+		drawCopiesPrompt();
 
 		const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
 		auto begin = [&](const char* name)
@@ -4064,6 +4303,7 @@ namespace app
 		{
 			pending_ = Pending::None;
 			pendingTarget_ = nullptr;
+			pendingMany_.clear();
 			ImGui::CloseCurrentPopup();
 		};
 		const KeyNames* names = db_ ? &db_->names() : nullptr;
@@ -4166,7 +4406,48 @@ namespace app
 			ImGui::EndPopup();
 		}
 
-		if (begin("Delete Collection"))
+		const bool deleteMany = !pendingMany_.empty();
+		if (deleteMany && begin("Delete Collection"))
+		{
+			// Several picked collections, each with everything under it.
+			const std::vector<Collection*> many = pendingCollections();
+			size_t under = 0;
+			for (const Collection* c : many)
+			{
+				std::vector<const Collection*> stack(c->children.begin(), c->children.end());
+				while (!stack.empty())
+				{
+					const Collection* x = stack.back();
+					stack.pop_back();
+					++under;
+					stack.insert(stack.end(), x->children.begin(), x->children.end());
+				}
+			}
+			ImGui::Text("Delete these %zu collections?", many.size());
+			for (size_t i = 0; i < many.size() && i < 12; ++i)
+				ImGui::BulletText("%s/%s", names->format(many[i]->classKey).c_str(), names->format(many[i]->key).c_str());
+			if (many.size() > 12) ImGui::BulletText("and %zu more", many.size() - 12);
+			if (under) ImGui::TextColored(kWarn, "The %zu collection%s under them go too.", under, under == 1 ? "" : "s");
+			ImGui::TextDisabled("References to them elsewhere are not changed.");
+			bool del = ImGui::Button("Delete All");
+			ImGui::SameLine();
+			const bool cancel = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape);
+			if (ConfirmKey()) del = true;
+			if (del)
+			{
+				nameAction("Delete " + std::to_string(many.size()) + " collections");
+				for (const uint64_t id : pendingMany_) // one may have gone with another
+					if (Collection* c = db_->findCollection(uint32_t(id >> 32), uint32_t(id))) removeTree(c);
+				clearPicks();
+				done();
+			}
+			else if (cancel)
+			{
+				done();
+			}
+			ImGui::EndPopup();
+		}
+		if (!deleteMany && begin("Delete Collection"))
 		{
 			Collection* c = pendingTarget_;
 			size_t under = 0;

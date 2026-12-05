@@ -638,3 +638,121 @@ TEST("mod traces: a line setting the value it checks (an earlier build's `PartDe
     for (const auto& [path, bytes] : original) CHECK(now.count(path) && now.at(path) == bytes);
     fs::remove_all(dir);
 }
+
+namespace {
+
+// car_list/all_cars's Cars, as the collection names its RefSpecs hold.
+std::vector<std::string> CarsOf(const Database& db) {
+    std::vector<std::string> out;
+    const Collection* c = db.findCollection(StringHash32("car_list"), StringHash32("all_cars"));
+    const Attribute* a = c ? c->find(StringHash32("Cars")) : nullptr;
+    CHECK(a != nullptr);
+    if (!a) return out;
+    for (uint32_t i = 0; i < a->count; ++i)
+        out.push_back(db.names().format(load32(a->data.bytes.data() + i * a->elemSize + 4, Endian::Little)));
+    return out;
+}
+
+std::string Joined(const std::vector<std::string>& v) {
+    std::string s;
+    for (const std::string& x : v) s += (s.empty() ? "" : ", ") + x;
+    return s;
+}
+
+} // namespace
+
+TEST("mod traces: uninstalling one of two mods that add to or take from one list leaves the other's entries where they are") {
+    auto db = LoadProStreet();
+    const std::vector<std::string> base = CarsOf(*db);
+    CHECK(base.size() > 4);
+    if (base.size() <= 4) return;
+    const std::string mid = base[2], first = base[0], twice = base[3], other = base[4];
+    auto check = [&](const std::vector<std::string>& want, const char* what) {
+        const std::vector<std::string> now = CarsOf(*db);
+        if (now != want) std::fprintf(stderr, "        %s:\n          got  %s\n          want %s\n", what, Joined(now).c_str(), Joined(want).c_str());
+        CHECK(now == want);
+    };
+    auto uninstall = [&](std::vector<TracedMod>& mods, size_t which) {
+        const UninstallResult r = Uninstall(*db, mods, {which});
+        if (!r.ok) std::fprintf(stderr, "        %s\n", r.error.c_str());
+        CHECK(r.ok);
+        for (const auto& [i, trace] : r.retraced) mods[i].trace = trace;
+        mods.erase(mods.begin() + ptrdiff_t(which));
+        return r;
+    };
+
+    // Two appends: each mod's trace removes its own car by value, wherever it is now.
+    {
+        auto keep = sc::CloneDatabase(*db);
+        std::vector<TracedMod> mods{InstallTraced(*db, "A", "attribulina 2\ncreate pvehicle/trace_a from pvehicle/street\n"
+                                                           "edit car_list/all_cars { append Cars = pvehicle/trace_a }\n"),
+                                    InstallTraced(*db, "B", "attribulina 2\ncreate pvehicle/trace_b from pvehicle/street\n"
+                                                           "edit car_list/all_cars { append Cars = pvehicle/trace_b }\n")};
+        CHECK(sc::Print(*mods[0].trace).find("remove Cars = pvehicle/trace_a\n") != std::string::npos);
+        const UninstallResult r = uninstall(mods, 0);
+        CHECK(!r.redone); // B's append doesn't clash with A's
+        std::vector<std::string> want = base;
+        want.push_back("trace_b");
+        check(want, "A uninstalled after B");
+        uninstall(mods, 0);
+        check(base, "both uninstalled");
+        db = std::move(keep);
+    }
+    // A car the list holds already, appended again, and a car both mods append.
+    {
+        auto keep = sc::CloneDatabase(*db);
+        std::vector<TracedMod> mods{
+            InstallTraced(*db, "A", "attribulina 2\nedit car_list/all_cars { append Cars = pvehicle/" + first + "\n append Cars = pvehicle/" + twice + " }\n"),
+            InstallTraced(*db, "B", "attribulina 2\nedit car_list/all_cars { append Cars = pvehicle/" + twice + "\n append Cars = pvehicle/" + other + " }\n")};
+        // A's trace can't remove by value a car the list holds twice, or put one back in the
+        // middle: it sets the whole list, and B is undone around it and done again.
+        CHECK(sc::Print(*mods[0].trace).find("    Cars = [\n") != std::string::npos);
+        CHECK(uninstall(mods, 0).redone);
+        std::vector<std::string> want = base;
+        want.push_back(twice);
+        want.push_back(other);
+        check(want, "A (a duplicate, and a car B appends too) uninstalled after B");
+        uninstall(mods, 0);
+        check(base, "both uninstalled");
+        db = std::move(keep);
+    }
+    // A takes a car from the middle, B appends one: the car goes back where it was.
+    {
+        auto keep = sc::CloneDatabase(*db);
+        std::vector<TracedMod> mods{InstallTraced(*db, "A", "attribulina 2\nedit car_list/all_cars { remove Cars = pvehicle/" + mid + " }\n"),
+                                    InstallTraced(*db, "B", "attribulina 2\nedit car_list/all_cars { append Cars = pvehicle/" + other + " }\n")};
+        // A's trace can't remove by value a car the list holds twice, or put one back in the
+        // middle: it sets the whole list, and B is undone around it and done again.
+        CHECK(sc::Print(*mods[0].trace).find("    Cars = [\n") != std::string::npos);
+        CHECK(uninstall(mods, 0).redone);
+        std::vector<std::string> want = base;
+        want.push_back(other);
+        check(want, "A (a removal) uninstalled after B");
+        uninstall(mods, 0);
+        check(base, "both uninstalled");
+        db = std::move(keep);
+    }
+    // A appends a car, B takes one from the middle: B's whole list, done again, mustn't bring A's car back.
+    {
+        auto keep = sc::CloneDatabase(*db);
+        std::vector<TracedMod> mods{InstallTraced(*db, "A", "attribulina 2\ncreate pvehicle/trace_a from pvehicle/street\n"
+                                                           "edit car_list/all_cars { append Cars = pvehicle/trace_a }\n"),
+                                    InstallTraced(*db, "B", "attribulina 2\nedit car_list/all_cars { remove Cars = pvehicle/" + mid + " }\n")};
+        uninstall(mods, 0);
+        std::vector<std::string> want = base;
+        want.erase(want.begin() + 2);
+        check(want, "A (an append) uninstalled after B took a car from the middle");
+        uninstall(mods, 0);
+        check(base, "both uninstalled");
+        db = std::move(keep);
+    }
+    // B takes away a car A appended: with A gone, so is the car.
+    {
+        std::vector<TracedMod> mods{InstallTraced(*db, "A", "attribulina 2\ncreate pvehicle/trace_a from pvehicle/street\n"
+                                                           "edit car_list/all_cars { append Cars = pvehicle/trace_a\n append Cars = pvehicle/" + other + " }\n"),
+                                    InstallTraced(*db, "B", "attribulina 2\nedit car_list/all_cars { remove Cars = pvehicle/trace_a }\n")};
+        uninstall(mods, 0);
+        check(base, "A uninstalled after B took one of its cars");
+        CHECK(!db->findCollection(StringHash32("pvehicle"), StringHash32("trace_a")));
+    }
+}

@@ -556,7 +556,7 @@ TEST("packs: attributes.bin under another name opens alone, and a folder holding
     bool skippedCopy = false;
     for (const FolderFile& f : FolderPacks(dir.string())) {
         loaded += f.skipped.empty();
-        if (f.path == russian) skippedCopy = f.skipped.find("database file of its own") != std::string::npos;
+        if (f.path == russian) skippedCopy = f.copies >= 0 && f.skipped.find("holds the same vaults as ATTRIBUTES.BIN (db)") == 0;
     }
     CHECK_EQ(loaded, size_t(2));
     CHECK(skippedCopy);
@@ -573,4 +573,105 @@ TEST("packs: attributes.bin under another name opens alone, and a folder holding
     for (const auto& pk : db.packs())
         for (const auto& v : pk->vaults) CHECK(v->warnings.empty());
     fs::remove_all(dir);
+}
+
+TEST("packs: a folder's files holding the same vaults load one of each group, the game's unless another is chosen") {
+    // The user's report: a copy of ATTRIBUTES.BIN or FE_ATTRIB.BIN beside it
+    // loaded with it, every collection twice in the tree.
+    namespace fs = std::filesystem;
+    const fs::path src = test::DataPath("attrib/databases/pc/prostreet-vanilla");
+    if (!fs::exists(src / "ATTRIBUTES.BIN")) return;
+    const fs::path dir = fs::temp_directory_path() / "attribulina_vault_copies";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    fs::copy_file(src / "ATTRIBUTES.BIN", dir / "ATTRIBUTES.BIN");
+    fs::copy_file(src / "ATTRIBUTES.BIN", dir / "attributes - russian.bin");
+    fs::copy_file(src / "FE_ATTRIB.BIN", dir / "FE_ATTRIB.BIN");
+    fs::copy_file(src / "FE_ATTRIB.BIN", dir / "FE_ATTRIB - Copy.BIN");
+    fs::copy_file(src / "cars_vault.BIN", dir / "cars_vault.BIN");
+    auto at = [](const std::vector<FolderFile>& files, const std::string& name) -> const FolderFile* {
+        for (const FolderFile& f : files)
+            if (fs::path(f.path).filename() == name) return &f;
+        static const FolderFile none;
+        CHECK(false);
+        return &none;
+    };
+    auto index = [](const std::vector<FolderFile>& files, const std::string& name) {
+        for (size_t i = 0; i < files.size(); ++i)
+            if (fs::path(files[i].path).filename() == name) return i;
+        return files.size();
+    };
+
+    std::vector<FolderFile> files = FolderPacks(dir.string());
+    const std::vector<std::vector<size_t>> groups = CopyGroups(files);
+    CHECK_EQ(groups.size(), size_t(2));
+    CHECK_EQ(fs::path(files.front().path).filename().string(), std::string("ATTRIBUTES.BIN"));
+    for (const auto& g : groups) CHECK_EQ(g.size(), size_t(2));
+    if (groups.size() == 2) {
+        CHECK(SharedVaults(files, groups[0]) == std::vector<std::string>{"db"});
+        CHECK(SharedVaults(files, groups[1]) == std::vector<std::string>{"frontend"});
+    }
+    // The game's own files load; the copies say which file loads in their place.
+    CHECK(at(files, "ATTRIBUTES.BIN")->skipped.empty() && at(files, "ATTRIBUTES.BIN")->gameFile);
+    CHECK(at(files, "FE_ATTRIB.BIN")->skipped.empty() && at(files, "FE_ATTRIB.BIN")->gameFile);
+    CHECK(!at(files, "FE_ATTRIB - Copy.BIN")->gameFile);
+    CHECK_EQ(at(files, "FE_ATTRIB - Copy.BIN")->skipped, std::string("holds the same vaults as FE_ATTRIB.BIN (frontend), which loads in its place"));
+    CHECK(at(files, "attributes - russian.bin")->skipped.find("holds the same vaults as ATTRIBUTES.BIN (db)") == 0);
+    CHECK(at(files, "cars_vault.BIN")->skipped.empty() && at(files, "cars_vault.BIN")->copies < 0);
+
+    // attribcli and the installer load the game's files and say what they skipped.
+    {
+        Database db;
+        std::vector<std::string> moved, notes;
+        install::LoadPacks(db, dir.string(), moved, &notes);
+        CHECK_EQ(db.packs().size(), size_t(3));
+        CHECK_EQ(notes.size(), size_t(2));
+        for (const std::string& n : notes) CHECK(n.find(": it holds the same vaults as ") != std::string::npos);
+    }
+
+    // The copy chosen in place of the game's file; the other database file first.
+    ChooseCopy(files, index(files, "FE_ATTRIB - Copy.BIN"));
+    ChooseCopy(files, index(files, "attributes - russian.bin"));
+    CHECK_EQ(fs::path(files.front().path).filename().string(), std::string("attributes - russian.bin"));
+    CHECK(at(files, "FE_ATTRIB - Copy.BIN")->skipped.empty());
+    CHECK(at(files, "FE_ATTRIB.BIN")->skipped.find("holds the same vaults as FE_ATTRIB - Copy.BIN") == 0);
+    CHECK(at(files, "ATTRIBUTES.BIN")->skipped.find("holds the same vaults as attributes - russian.bin") == 0);
+    {
+        Database db;
+        for (const FolderFile& f : files)
+            if (f.skipped.empty()) db.loadPack(f.path);
+        CHECK_EQ(db.packs().size(), size_t(3));
+        for (const auto& pk : db.packs())
+            for (const auto& v : pk->vaults) CHECK(v->warnings.empty());
+    }
+    // All of a group, merged; never two database files.
+    ChooseCopy(files, index(files, "FE_ATTRIB.BIN"), true);
+    CHECK(at(files, "FE_ATTRIB.BIN")->skipped.empty() && at(files, "FE_ATTRIB - Copy.BIN")->skipped.empty());
+    ChooseCopy(files, index(files, "ATTRIBUTES.BIN"), true);
+    CHECK_EQ(fs::path(files.front().path).filename().string(), std::string("ATTRIBUTES.BIN"));
+    CHECK(at(files, "attributes - russian.bin")->skipped.find("is a database file of its own") == 0);
+    fs::remove_all(dir);
+}
+
+TEST("packs: no folder of the test databases holds the same vault in two files it loads") {
+    namespace fs = std::filesystem;
+    const fs::path root = test::DataPath("attrib/databases");
+    if (!fs::exists(root)) return;
+    size_t folders = 0;
+    for (const auto& platform : fs::directory_iterator(root)) {
+        if (!platform.is_directory()) continue;
+        for (const auto& game : fs::directory_iterator(platform.path())) {
+            if (!game.is_directory() || !FindFileNoCase(game.path().string(), "attributes.bin")) continue;
+            ++folders;
+            const std::vector<FolderFile> files = FolderPacks(game.path().string());
+            const std::vector<std::vector<size_t>> groups = CopyGroups(files);
+            for (const auto& g : groups) {
+                std::string list;
+                for (size_t i : g) list += " " + fs::path(files[i].path).filename().string();
+                std::fprintf(stderr, "        %s:%s\n", game.path().string().c_str(), list.c_str());
+            }
+            CHECK(groups.empty());
+        }
+    }
+    CHECK(folders > 30);
 }

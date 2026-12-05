@@ -120,9 +120,12 @@ namespace attrib::install
 	// Loads every pack of a folder (FolderPacks), or one pack after its
 	// folder's attributes.bin, as attribcli does. OGVI's saves of World event
 	// vaults go back to gc.vaults as the game's event vault files: their own
-	// files are added to `movedFrom`, which saving removes. Throws on a pack
-	// that doesn't load.
-	void LoadPacks(Database& db, const std::string& path, std::vector<std::string>& movedFrom);
+	// files are added to `movedFrom`, which saving removes. Of files holding
+	// the same vaults (a copy of FE_ATTRIB.BIN beside it), the game's own
+	// loads, and `notes` says which were skipped. Throws on a pack that
+	// doesn't load.
+	void LoadPacks(Database& db, const std::string& path, std::vector<std::string>& movedFrom,
+		std::vector<std::string>* notes = nullptr);
 
 	struct ModSettings
 	{

@@ -7,8 +7,14 @@
 #include "VaultLib.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace attrib
@@ -61,31 +67,70 @@ namespace attrib
 		{
 			bool pack = false;     // LooksLikePack
 			bool database = false; // HoldsDatabase
+			std::vector<std::string> vaults;
 		};
 
-		// The file read once: is it a pack, and does it hold a database?
-		PackProbe Probe(const std::string& path, bool database)
+		// The file read once: is it a pack, and with `describe`, its vaults and
+		// does it hold a database?
+		PackProbe Probe(const std::string& path, bool describe)
 		{
 			PackProbe out;
+			auto read = [&](ByteSpan pack)
+			{
+				out.pack = true;
+				if (!describe) return;
+				PackSummary s = DescribePack(pack);
+				out.database = s.hasDatabase;
+				out.vaults = std::move(s.vaults);
+			};
 			try
 			{
 				const Bytes b = ReadFile(path);
 				if (b.size() < 4) return out;
 				if (IsPackData(b))
 				{
-					out.pack = true;
-					if (database) out.database = DescribePack(b).hasDatabase;
+					read(b);
 					return out;
 				}
 				if (!ParseLzHeader(b)) return out;
 				const Bytes u = Decompress(b);
-				out.pack = u.size() >= 4 && std::memcmp(u.data(), "VPAK", 4) == 0;
-				if (out.pack && database) out.database = DescribePack(u).hasDatabase;
+				if (u.size() >= 4 && std::memcmp(u.data(), "VPAK", 4) == 0) read(u);
 			}
 			catch (const std::exception&)
 			{
 			}
 			return out;
+		}
+
+		// The names the games load their packs by (GLOBAL\..., any case).
+		bool GamePackName(const std::string& file)
+		{
+			static const char* const kNames[] = { "attributes.bin", "fe_attrib.bin", "cars_vault.bin", "gameplay.lzc", "gameplay.bin",
+				"commerce.bin" };
+			const std::string l = Lower(file);
+			return std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) { return l == n; });
+		}
+
+		std::string FileName(const std::string& path)
+		{
+			return ToUtf8(FromUtf8(path).filename());
+		}
+
+		FolderFile Skipped(const std::string& path, std::string why)
+		{
+			FolderFile f;
+			f.path = path;
+			f.skipped = std::move(why);
+			return f;
+		}
+
+		FolderFile Described(const std::string& path, const PackProbe& probe)
+		{
+			FolderFile f;
+			f.path = path;
+			f.vaults = probe.vaults;
+			f.database = probe.database;
+			return f;
 		}
 	} // namespace
 
@@ -99,11 +144,76 @@ namespace attrib
 		return Probe(path, true).database;
 	}
 
+	std::vector<std::vector<size_t>> CopyGroups(const std::vector<FolderFile>& files)
+	{
+		std::vector<std::vector<size_t>> out;
+		for (size_t i = 0; i < files.size(); ++i)
+		{
+			const int g = files[i].copies;
+			if (g < 0) continue;
+			if (size_t(g) >= out.size()) out.resize(size_t(g) + 1);
+			out[size_t(g)].push_back(i);
+		}
+		return out;
+	}
+
+	std::vector<std::string> SharedVaults(const std::vector<FolderFile>& files, const std::vector<size_t>& group)
+	{
+		std::vector<std::string> order, out;
+		std::map<std::string, int> holders;
+		for (size_t i : group)
+		{
+			std::set<std::string> own;
+			for (const std::string& v : files[i].vaults)
+				if (own.insert(Lower(v)).second)
+				{
+					if (!holders.count(Lower(v))) order.push_back(v);
+					++holders[Lower(v)];
+				}
+		}
+		for (const std::string& v : order)
+			if (holders[Lower(v)] > 1) out.push_back(v);
+		return out;
+	}
+
+	void ChooseCopy(std::vector<FolderFile>& files, size_t pick, bool all)
+	{
+		if (pick >= files.size() || files[pick].copies < 0) return;
+		const std::vector<size_t> group = CopyGroups(files)[size_t(files[pick].copies)];
+		// One database loads: the one picked, else (all of them) the first.
+		size_t database = files[pick].database ? pick : files.size();
+		if (all && database == files.size())
+			for (size_t i : group)
+				if (files[i].database)
+				{
+					database = i;
+					break;
+				}
+		std::string shared;
+		const std::vector<std::string> names = SharedVaults(files, group);
+		for (size_t k = 0; k < names.size() && k < 3; ++k) shared += (k ? ", " : "") + names[k];
+		if (names.size() > 3) shared += " and " + std::to_string(names.size() - 3) + " more";
+		const std::string picked = FileName(files[pick].path);
+		for (size_t i : group)
+		{
+			const bool load = i == pick || i == database || (all && !files[i].database);
+			if (load) files[i].skipped.clear();
+			else if (all) files[i].skipped = "is a database file of its own, and " + FileName(files[database].path) + " defines the classes";
+			else files[i].skipped = "holds the same vaults as " + picked + " (" + shared + "), which loads in its place";
+		}
+		// The database file goes first, in place of the folder's attributes.bin
+		// when it is one of the group: it defines the classes the others use.
+		if (database < files.size() && database > 0 && files[0].copies == files[pick].copies)
+			std::rotate(files.begin(), files.begin() + ptrdiff_t(database), files.begin() + ptrdiff_t(database) + 1);
+	}
+
 	std::vector<FolderFile> FolderPacks(const std::string& dir)
 	{
 		const std::optional<std::string> attrs = FindFileNoCase(dir, "attributes.bin");
 		if (!attrs) throw std::runtime_error("no attributes.bin in " + dir);
-		std::vector<FolderFile> out{ {*attrs, {}, {}} };
+		std::vector<FolderFile> out{ Described(*attrs, Probe(*attrs, true)) };
+		out.front().database = true; // whatever it holds, it is the folder's database file
+		out.front().gameFile = true;
 		std::vector<fs::path> files;
 		std::error_code ec;
 		for (const auto& e : fs::directory_iterator(FromUtf8(dir), ec))
@@ -121,24 +231,18 @@ namespace attrib
 				lzc.replace_extension(".lzc");
 				if (FindFileNoCase(dir, ToUtf8(lzc.filename())))
 				{
-					out.push_back({ ToUtf8(f), ToUtf8(lzc.filename()) + " holds the same vaults", {} });
+					out.push_back(Skipped(ToUtf8(f), ToUtf8(lzc.filename()) + " holds the same vaults"));
 					continue;
 				}
 			}
 			const PackProbe probe = Probe(ToUtf8(f), true);
 			if (!probe.pack)
 			{
-				out.push_back({ ToUtf8(f), "not an attribute pack", {} });
+				out.push_back(Skipped(ToUtf8(f), "not an attribute pack"));
 				continue;
 			}
-			// attributes.bin under another name (a translation, a backup): a
-			// database of its own, which the folder's attributes.bin isn't.
-			if (probe.database)
-			{
-				out.push_back({ ToUtf8(f), "a database file of its own, like attributes.bin (open it alone to edit it)", {} });
-				continue;
-			}
-			out.push_back({ ToUtf8(f), {}, {} });
+			out.push_back(Described(ToUtf8(f), probe));
+			out.back().gameFile = GamePackName(ToUtf8(f.filename()));
 		}
 		// World's event vaults, in GLOBAL\gc.vaults (the folders under it hold
 		// other files, such as a mod's choices of gpcore.bin).
@@ -149,7 +253,18 @@ namespace attrib
 				if (e.is_regular_file(ec) && Lower(ToUtf8(e.path().extension())) == ".bin") vaults.push_back(e.path());
 			std::sort(vaults.begin(), vaults.end());
 			const size_t first = out.size();
-			for (const fs::path& f : vaults) out.push_back({ ToUtf8(f), LooksLikePack(ToUtf8(f)) ? std::string() : "not an attribute pack", {} });
+			for (const fs::path& f : vaults)
+			{
+				const PackProbe probe = Probe(ToUtf8(f), true);
+				if (!probe.pack)
+				{
+					out.push_back(Skipped(ToUtf8(f), "not an attribute pack"));
+					continue;
+				}
+				out.push_back(Described(ToUtf8(f), probe));
+				const std::string stem = Lower(ToUtf8(f.stem()));
+				out.back().gameFile = std::any_of(probe.vaults.begin(), probe.vaults.end(), [&](const std::string& v) { return Lower(v) == stem; });
+			}
 			// OGVI saves every event vault as a VPAK beside attributes.bin, where
 			// the game doesn't look (VaultLib.h): that file is the newer.
 			for (size_t i = 1; i < first; ++i)
@@ -168,7 +283,82 @@ namespace attrib
 				}
 			}
 		}
+
+		// Files holding a vault of the same name: the game loads one file of
+		// each name, so one of them loads.
+		std::vector<size_t> root(out.size());
+		for (size_t i = 0; i < out.size(); ++i) root[i] = i;
+		std::function<size_t(size_t)> find = [&](size_t i) { return root[i] == i ? i : root[i] = find(root[i]); };
+		std::map<std::string, size_t> holder;
+		for (size_t i = 0; i < out.size(); ++i)
+		{
+			if (!out[i].skipped.empty()) continue;
+			for (const std::string& v : out[i].vaults)
+			{
+				const auto [it, added] = holder.emplace(Lower(v), i);
+				if (!added) root[find(i)] = find(it->second);
+			}
+		}
+		std::map<size_t, int> number;
+		std::vector<size_t> size(out.size(), 0);
+		for (size_t i = 0; i < out.size(); ++i)
+			if (out[i].skipped.empty()) ++size[find(i)];
+		for (size_t i = 0; i < out.size(); ++i)
+		{
+			if (!out[i].skipped.empty() || size[find(i)] < 2) continue;
+			const auto [it, added] = number.emplace(find(i), int(number.size()));
+			out[i].copies = it->second;
+		}
+		// The game's own file, else the first; attributes.bin in its group, and
+		// outside it never another database file.
+		for (const std::vector<size_t>& group : CopyGroups(out))
+		{
+			const bool withAttributes = group.front() == 0;
+			auto fits = [&](size_t i, bool game) { return (!game || out[i].gameFile) && (withAttributes || !out[i].database); };
+			size_t pick = withAttributes ? 0 : out.size();
+			for (const bool game : {true, false})
+				for (size_t i : group)
+					if (pick == out.size() && fits(i, game)) pick = i;
+			ChooseCopy(out, pick == out.size() ? group.front() : pick); // never moves attributes.bin from the front
+		}
+		// attributes.bin under another name (a translation, a backup) that holds
+		// none of its vaults: a database of its own, which the folder's isn't.
+		for (size_t i = 1; i < out.size(); ++i)
+			if (out[i].database && out[i].skipped.empty())
+				out[i].skipped = "a database file of its own, like attributes.bin (open it alone to edit it)";
 		return out;
+	}
+
+	std::string FileModified(const std::string& path)
+	{
+		std::error_code ec;
+		const fs::file_time_type written = fs::last_write_time(FromUtf8(path), ec);
+		if (ec) return {};
+		// file_time_type's clock to the system clock, the way every standard library takes.
+		const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+			written - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+		const std::time_t when = std::chrono::system_clock::to_time_t(sys);
+		std::tm t{};
+#ifdef _WIN32
+		localtime_s(&t, &when);
+#else
+		localtime_r(&when, &t);
+#endif
+		char buf[32];
+		std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &t);
+		return buf;
+	}
+
+	std::string FileSizeText(const std::string& path)
+	{
+		std::error_code ec;
+		const uintmax_t n = fs::file_size(FromUtf8(path), ec);
+		if (ec) return {};
+		char buf[32];
+		if (n >= 1024 * 1024) std::snprintf(buf, sizeof(buf), "%.1f MB", double(n) / (1024.0 * 1024.0));
+		else if (n >= 1024) std::snprintf(buf, sizeof(buf), "%.1f KB", double(n) / 1024.0);
+		else std::snprintf(buf, sizeof(buf), "%u bytes", unsigned(n));
+		return buf;
 	}
 
 	std::string EventVaultPath(const std::string& pack, const std::string& file)

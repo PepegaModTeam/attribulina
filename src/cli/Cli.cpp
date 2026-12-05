@@ -373,7 +373,9 @@ which decides how values read; lines that fail come out as comments.
 					err_ << "attribcli: " << path << " doesn't say which game and platform it is from (" << detection_.reason << "); reading it as "
 					<< t.name() << " (" << t.id() << "). --target names another.\n";
 				db->setTarget(t);
-				install::LoadPacks(*db, path, movedFrom_);
+				std::vector<std::string> notes;
+				install::LoadPacks(*db, path, movedFrom_, &notes);
+				for (const std::string& n : notes) err_ << "warning: " << n << "\n";
 				for (const auto& pk : db->packs())
 					for (const std::string& w : PackWarnings(*pk)) err_ << "warning: " << w << "\n";
 				return db;

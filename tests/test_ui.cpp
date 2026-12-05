@@ -7381,3 +7381,320 @@ TEST("ui: state graph builder: Import Lua puts a Lua file, a compiled chunk or p
     CHECK(probe.conflicts.empty());
     fs::remove_all(dir);
 }
+
+TEST("ui: a folder holding a copy of a pack asks which to open, keeps the choice on Reload, and draws merged copies without ID conflicts") {
+    // The user's report: a copy of FE_ATTRIB.BIN beside it loaded too, each
+    // of its collections twice in the tree, with ImGui's ID conflict error.
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "attribulina_ui_copies";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    for (const char* f : {"ATTRIBUTES.BIN", "FE_ATTRIB.BIN"}) fs::copy_file(fs::path(ProStreetDir()) / f, tmp / f);
+    fs::copy_file(fs::path(ProStreetDir()) / "FE_ATTRIB.BIN", tmp / "FE_ATTRIB - Copy.BIN");
+    const std::string copy = (tmp / "FE_ATTRIB - Copy.BIN").string();
+    auto& probe = test::UiProbe::get();
+    auto logged = [](const app::App& a, const std::string& part) {
+        for (const auto& l : a.log())
+            if (l.text.find(part) != std::string::npos) return true;
+        return false;
+    };
+
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    probe.conflicts.clear();
+    platform::HeadlessHost host;
+    {
+        app::App a(host);
+        a.setup(1.0f, "");
+        a.setUserKeysPath("");
+        imgui.run(a, 1);
+        CHECK(!a.open(tmp.string())); // it asks first
+        imgui.run(a, 2);
+        CHECK(!a.database() || a.database()->packs().empty());
+        CHECK(probe.find("FE_ATTRIB.BIN  (the file the game loads)", "Same Vaults") != nullptr);
+        ClickItem(imgui, a, probe.find("FE_ATTRIB - Copy.BIN", "Same Vaults"));
+        ClickItem(imgui, a, probe.find("Open", "Same Vaults"));
+        imgui.run(a, 2);
+        CHECK(a.database() && a.database()->packs().size() == 2);
+        CHECK(a.database() && a.database()->packs().size() == 2 && a.database()->packs().back()->path == copy);
+        CHECK(logged(a, "Skipped FE_ATTRIB.BIN: it holds the same vaults as FE_ATTRIB - Copy.BIN (frontend)"));
+        // Reload opens what was chosen without asking.
+        CHECK(a.reload());
+        imgui.run(a, 2);
+        CHECK(probe.find("Open", "Same Vaults") == nullptr);
+        CHECK(a.database() && a.database()->packs().size() == 2 && a.database()->packs().back()->path == copy);
+        CHECK_EQ(Errors(a), size_t(0));
+    }
+    {
+        app::App a(host);
+        a.setup(1.0f, "");
+        a.setUserKeysPath("");
+        imgui.run(a, 1);
+        CHECK(!a.open(tmp.string()));
+        imgui.run(a, 2);
+        ClickItem(imgui, a, probe.find("All of them, merged (may not work)", "Same Vaults"));
+        ClickItem(imgui, a, probe.find("Open", "Same Vaults"));
+        imgui.run(a, 2);
+        Database* db = a.database();
+        CHECK(db && db->packs().size() == 3);
+        CHECK(logged(a, "Opened FE_ATTRIB - Copy.BIN, FE_ATTRIB.BIN together"));
+        // Every class with collections twice, its tree drawn open.
+        size_t twice = 0;
+        if (db)
+            for (const auto& cls : db->classes()) {
+                std::set<uint32_t> keys;
+                bool dup = false;
+                for (const Collection* c : cls->collections) dup |= !keys.insert(c->key).second;
+                if (!dup) continue;
+                ++twice;
+                a.select(cls->collections.back(), true);
+                imgui.run(a, 2);
+            }
+        CHECK(twice > 0);
+        for (const auto& c : probe.conflicts) std::printf("        ID conflict: %s\n", c.c_str());
+        CHECK(probe.conflicts.empty());
+        CHECK_EQ(Errors(a), size_t(0));
+    }
+    fs::remove_all(tmp);
+}
+
+TEST("ui: View > Key Hasher hashes text, looks a key up by its names and what has it, and remembers a name") {
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    auto& probe = test::UiProbe::get();
+    probe.conflicts.clear();
+    platform::HeadlessHost host;
+    {
+        // Nothing open: the names are read for it.
+        app::App a(host);
+        a.setup(1.0f, "");
+        a.setUserKeysPath("");
+        imgui.run(a, 1);
+        ClickItem(imgui, a, probe.find("View"));
+        imgui.run(a, 1);
+        ClickItem(imgui, a, probe.find("Key Hasher"));
+        imgui.run(a, 2);
+        ClickItem(imgui, a, probe.find("##lookup", "Key Hasher"));
+        imgui.type(a, "0x0D85E4A9");
+        imgui.run(a, 2);
+        CHECK(a.database() && a.database()->names().size() > 1000);
+        CHECK_EQ(Errors(a), size_t(0));
+    }
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(ProStreetDir()));
+    imgui.run(a, 2);
+    ClickItem(imgui, a, probe.find("View"));
+    imgui.run(a, 1);
+    ClickItem(imgui, a, probe.find("Key Hasher"));
+    imgui.run(a, 2);
+    CHECK(probe.find("##hashtext", "Key Hasher") != nullptr);
+
+    // A name: what has its hash opens from the list.
+    ClickItem(imgui, a, probe.find("##hashtext", "Key Hasher"));
+    imgui.type(a, "all_cars");
+    imgui.run(a, 2);
+    Collection* allCars = a.database()->findCollection(StringHash32("car_list"), StringHash32("all_cars"));
+    CHECK(allCars != nullptr);
+    CHECK_EQ(probe.count("collection car_list/all_cars", "Key Hasher"), 1);
+    ClickItem(imgui, a, probe.find("collection car_list/all_cars", "Key Hasher"));
+    imgui.run(a, 2);
+    CHECK(allCars && a.selection() == allCars);
+
+    // Its key in hex: the same collection, by the name list's name.
+    char key[16];
+    std::snprintf(key, sizeof(key), "%08x", StringHash32("all_cars"));
+    ClickItem(imgui, a, probe.find("##lookup", "Key Hasher"));
+    imgui.type(a, key);
+    imgui.run(a, 2);
+    CHECK_EQ(probe.count("collection car_list/all_cars", "Key Hasher"), 2);
+    // A field's key.
+    ClickItem(imgui, a, probe.find("##lookup", "Key Hasher"));
+    imgui.key(a, ImGuiKey_A | ImGuiMod_Ctrl);
+    char field[16];
+    std::snprintf(field, sizeof(field), "0x%08X", StringHash32("Cars"));
+    imgui.type(a, field);
+    imgui.run(a, 2);
+    CHECK(probe.find("field car_list.Cars", "Key Hasher") != nullptr);
+
+    // A name the list doesn't have, remembered.
+    const std::string fresh = "attribulina_hasher_test_name";
+    CHECK(a.database()->names().find(StringHash32(fresh)) == nullptr);
+    ClickItem(imgui, a, probe.find("##hashtext", "Key Hasher"));
+    imgui.key(a, ImGuiKey_A | ImGuiMod_Ctrl);
+    imgui.type(a, fresh.c_str());
+    imgui.run(a, 2);
+    ClickItem(imgui, a, probe.find("Remember This Name", "Key Hasher"));
+    imgui.run(a, 2);
+    const std::string* known = a.database()->names().find(StringHash32(fresh));
+    CHECK(known && *known == fresh);
+    CHECK_EQ(Errors(a), size_t(0));
+    for (const auto& c : probe.conflicts) std::printf("        ID conflict: %s\n", c.c_str());
+    CHECK(probe.conflicts.empty());
+}
+
+TEST("ui: Ctrl+click and Shift+click pick collections in the Classes tree, and the Explorer's commands take them all") {
+    platform::HeadlessImGui imgui;
+    imgui.beforeFrame = ProbeBefore;
+    imgui.afterFrame = ProbeAfter;
+    auto& probe = test::UiProbe::get();
+    probe.conflicts.clear();
+    platform::HeadlessHost host;
+    app::App a(host);
+    a.setup(1.0f, "");
+    a.setUserKeysPath("");
+    CHECK(a.open(ProStreetDir()));
+    imgui.run(a, 2);
+    Database* db = a.database();
+    CHECK(db);
+    if (!db) return;
+    const KeyNames& names = db->names();
+    auto lower = [](std::string x) {
+        for (char& ch : x) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        return x;
+    };
+    // A class with five named root collections and nothing under them, as the tree sorts them.
+    std::vector<Collection*> roots;
+    for (const auto& cls : db->classes()) {
+        std::vector<Collection*> leaves;
+        for (Collection* c : cls->collections)
+            if (!c->parent && c->children.empty() && names.find(c->key)) leaves.push_back(c);
+        if (leaves.size() < 5 || leaves.size() > 40) continue;
+        std::sort(leaves.begin(), leaves.end(), [&](const Collection* x, const Collection* y) {
+            return lower(names.format(x->key)) < lower(names.format(y->key));
+        });
+        // Each name once among what the tree shows.
+        std::set<std::string> seen;
+        bool unique = true;
+        for (const Collection* c : cls->collections) unique &= seen.insert(names.format(c->key)).second;
+        if (!unique || cls->collections.size() != leaves.size()) continue;
+        roots.assign(leaves.begin(), leaves.begin() + 5);
+        break;
+    }
+    CHECK_EQ(roots.size(), size_t(5));
+    if (roots.size() != 5) return;
+    const std::string cls = names.format(roots[0]->classKey);
+    const uint32_t classKey = roots[0]->classKey;
+    std::vector<uint32_t> keys;
+    std::vector<std::string> rootNames;
+    for (const Collection* c : roots) {
+        keys.push_back(c->key);
+        rootNames.push_back(names.format(c->key));
+    }
+    a.select(roots[0], true);
+    imgui.run(a, 3);
+    auto item = [&](const Collection* c) { return probe.find(a.database()->names().format(c->key), "Explorer"); };
+    auto click = [&](const Collection* c, int mod, int button = 0) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (mod) io.AddKeyEvent(ImGuiKey(mod), true); // a frame before the click, as a user's would be
+        imgui.run(a, 1);
+        ClickItem(imgui, a, item(c), button);
+        if (mod) io.AddKeyEvent(ImGuiKey(mod), false);
+        imgui.run(a, 2);
+    };
+    auto picked = [&](std::initializer_list<int> which) {
+        bool all = a.pickedCount() == which.size();
+        for (int i : which) all &= a.isPicked(roots[size_t(i)]);
+        return all;
+    };
+
+    // A plain click opens one, as before.
+    click(roots[1], 0);
+    CHECK(a.selection() == roots[1]);
+    CHECK_EQ(a.pickedCount(), size_t(0));
+    // Ctrl+click picks another, with the open one; it doesn't open it.
+    click(roots[2], ImGuiMod_Ctrl);
+    CHECK(picked({1, 2}));
+    CHECK(a.selection() == roots[1]);
+    // Shift+click: the run from the last one clicked.
+    click(roots[4], ImGuiMod_Shift);
+    CHECK(picked({2, 3, 4}));
+    // Ctrl+click on a picked one drops it.
+    click(roots[3], ImGuiMod_Ctrl);
+    CHECK(picked({2, 4}));
+
+    // Ctrl+C copies both.
+    imgui.key(a, ImGuiKey_C | ImGuiMod_Ctrl);
+    imgui.run(a, 1);
+    const std::optional<Clip> clip = DecodeClip(ImGui::GetClipboardText() ? ImGui::GetClipboardText() : "");
+    CHECK(clip && clip->collections.size() == 2);
+    if (clip && clip->collections.size() == 2) {
+        CHECK_EQ(clip->collections[0].key, roots[2]->key);
+        CHECK_EQ(clip->collections[1].key, roots[4]->key);
+    }
+
+    // A picked one's menu is for both: Duplicate makes a copy of each, and picks the copies.
+    click(roots[2], 0, 1);
+    CHECK(probe.find("Open in New Tabs") != nullptr);
+    ClickItem(imgui, a, probe.find("Duplicate"));
+    imgui.run(a, 2);
+    Collection* copy2 = db->findCollection(roots[2]->classKey, StringHash32(names.format(roots[2]->key) + "_copy"));
+    Collection* copy4 = db->findCollection(roots[4]->classKey, StringHash32(names.format(roots[4]->key) + "_copy"));
+    CHECK(copy2 && copy4);
+    CHECK_EQ(a.pickedCount(), size_t(2));
+    CHECK(a.isPicked(copy2) && a.isPicked(copy4));
+
+    // Delete... on them: one prompt, one undo step.
+    if (copy2) {
+        click(copy2, 0, 1);
+        ClickItem(imgui, a, probe.find("Delete..."));
+        imgui.run(a, 2);
+        ClickItem(imgui, a, probe.find("Delete All", "Delete Collection"));
+        imgui.run(a, 2);
+    }
+    CHECK(!db->findCollection(roots[2]->classKey, StringHash32(names.format(roots[2]->key) + "_copy")));
+    CHECK(!db->findCollection(roots[4]->classKey, StringHash32(names.format(roots[4]->key) + "_copy")));
+    CHECK_EQ(a.pickedCount(), size_t(0));
+    CHECK(a.undo());
+    imgui.run(a, 2);
+    db = a.database(); // undo made the database again: find everything by key
+    for (Collection*& r : roots) r = db->findCollection(classKey, keys[size_t(&r - roots.data())]);
+    CHECK(db->findCollection(classKey, StringHash32(rootNames[2] + "_copy")));
+    CHECK(db->findCollection(classKey, StringHash32(rootNames[4] + "_copy")));
+
+    // Escape drops the picks, and so does a plain click.
+    click(roots[0], 0);
+    click(roots[1], ImGuiMod_Ctrl);
+    CHECK(picked({0, 1}));
+    imgui.key(a, ImGuiKey_Escape);
+    imgui.run(a, 2);
+    CHECK_EQ(a.pickedCount(), size_t(0));
+    click(roots[1], ImGuiMod_Ctrl);
+    CHECK(picked({0, 1}));
+    click(roots[3], 0);
+    CHECK_EQ(a.pickedCount(), size_t(0));
+    CHECK(a.selection() == roots[3]);
+
+    // Add to Script writes each.
+    click(roots[0], ImGuiMod_Ctrl);
+    CHECK(picked({0, 3}));
+    click(roots[0], 0, 1);
+    ClickItem(imgui, a, probe.find("Add to Script"));
+    imgui.run(a, 1);
+    ClickItem(imgui, a, probe.find("These 2 Collections"));
+    imgui.run(a, 2);
+    const std::string text = a.scriptText();
+    CHECK(text.find("collection " + cls + "/" + rootNames[0]) != std::string::npos);
+    CHECK(text.find("collection " + cls + "/" + rootNames[3]) != std::string::npos);
+
+    // Cut both, and paste them as children of another: both move there.
+    CHECK(picked({0, 3}));
+    click(roots[0], 0, 1);
+    ClickItem(imgui, a, probe.find("Cut"));
+    imgui.run(a, 1);
+    click(roots[4], 0);
+    imgui.key(a, ImGuiKey_V | ImGuiMod_Ctrl | ImGuiMod_Shift);
+    imgui.run(a, 2);
+    db = a.database();
+    for (const size_t k : {size_t(0), size_t(3)}) {
+        const Collection* moved = db->findCollection(classKey, keys[k]);
+        CHECK(moved && moved->parent && moved->parent->key == keys[4]);
+    }
+
+    CHECK_EQ(Errors(a), size_t(0));
+    for (const auto& c : probe.conflicts) std::printf("        ID conflict: %s\n", c.c_str());
+    CHECK(probe.conflicts.empty());
+}

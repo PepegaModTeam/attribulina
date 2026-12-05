@@ -394,7 +394,13 @@ namespace installer
 		ensureData();
 		auto db = data_->newDatabase(userKeysFile());
 		db->setTarget(target);
-		install::LoadPacks(*db, f.global, movedFrom);
+		std::vector<std::string> notes;
+		install::LoadPacks(*db, f.global, movedFrom, &notes);
+		for (const std::string& n : notes)
+		{
+			post(Level::Warning, n);
+			if (found) ++found->warnings;
+		}
 		for (const auto& pk : db->packs())
 		{
 			const std::string name = FileName(pk->path);

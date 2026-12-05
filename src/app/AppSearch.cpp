@@ -4,13 +4,17 @@
 
 #include "App.h"
 
+#include "core/Hash.h"
+
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <chrono>
+#include <cstdio>
 
 namespace app
 {
@@ -20,6 +24,7 @@ namespace app
 	namespace
 	{
 		const ImVec4 kError(1.0f, 0.42f, 0.38f, 1.0f);
+		const ImVec4 kWarn(1.0f, 0.72f, 0.25f, 1.0f);
 		const char* kWindowSearch = "Search";
 
 		// The result table's columns as text, for the clipboard.
@@ -417,6 +422,186 @@ namespace app
 								fieldFilter_.clear();
 						}
 					}
+				}
+			}
+		}
+		ImGui::End();
+	}
+
+	// ------------------------------------------------------------ key hasher ---
+
+	void App::drawKeyHasher()
+	{
+		if (!showHasher_) return;
+		ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 34, ImGui::GetFontSize() * 30), ImGuiCond_FirstUseEver);
+		if (!ImGui::Begin("Key Hasher", &showHasher_))
+		{
+			ImGui::End();
+			return;
+		}
+		// The names are the database's dictionaries, read with an empty one when nothing is open.
+		if (!db_ && (!hashText_.empty() || !hashLookup_.empty())) ensureDatabase();
+		const KeyNames* names = db_ ? &db_->names() : nullptr;
+		const KeyNames* binNames = db_ ? &db_->binNames() : nullptr;
+		auto hex32 = [](uint32_t v)
+		{
+			char b[16];
+			std::snprintf(b, sizeof(b), "0x%08X", v);
+			return std::string(b);
+		};
+		auto hex64 = [](uint64_t v)
+		{
+			char b[24];
+			std::snprintf(b, sizeof(b), "0x%016llX", static_cast<unsigned long long>(v));
+			return std::string(b);
+		};
+		// What in the open database has `key`: classes, fields, collections, vaults.
+		auto uses = [&](uint32_t key)
+		{
+			if (!db_ || !db_->hasSchema()) return;
+			const KeyNames& n = db_->names();
+			size_t shown = 0;
+			auto row = [&](const std::string& text, Collection* c, ClassDef* cls)
+			{
+				if (shown++ >= 40) return;
+				ImGui::PushID(int(shown));
+				if (ImGui::Selectable(text.c_str(), false))
+				{
+					if (c) select(c, true);
+					else if (cls) revealClass(cls);
+				}
+				if (c || cls) ImGui::SetItemTooltip("%s", c ? "Open it (middle-click: in a new tab)" : "Show it in the Explorer");
+				if (c) linkClicks(c);
+				ImGui::PopID();
+			};
+			for (ClassDef* cls : sortedClasses_)
+			{
+				if (cls->key == key) row("class " + n.format(cls->key), nullptr, cls);
+				for (const FieldDef& f : cls->fields)
+					if (f.key == key) row("field " + n.format(cls->key) + "." + n.format(f.key), nullptr, cls);
+				if (Collection* c = db_->findCollection(cls->key, key)) row("collection " + n.format(cls->key) + "/" + n.format(c->key), c, nullptr);
+			}
+			for (const auto& pk : db_->packs())
+				for (const auto& v : pk->vaults)
+					if (StringHash32(v->name) == key) row("vault " + v->name, nullptr, nullptr);
+			if (!shown) ImGui::TextDisabled("Nothing in this database has this key.");
+			else if (shown > 40) ImGui::TextDisabled("and %zu more", shown - 40);
+		};
+		// One hash: its name, its value (selectable to copy), and the name the list has for it.
+		auto hashRow = [&](const char* hash, const std::string& value, const std::string* known, const std::string& text, const char* tip)
+		{
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(hash);
+			if (tip) ImGui::SetItemTooltip("%s", tip);
+			ImGui::TableNextColumn();
+			ImGui::PushID(hash);
+			std::string v = value;
+			ImGui::SetNextItemWidth(-FLT_MIN);
+			ImGui::InputText("##value", &v, ImGuiInputTextFlags_ReadOnly);
+			ImGui::TableNextColumn();
+			if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(value.c_str());
+			ImGui::TableNextColumn();
+			if (!names) ImGui::TextDisabled("-");
+			else if (!known) ImGui::TextDisabled("no name known");
+			else if (text.empty() || *known != text) ImGui::TextUnformatted(known->c_str());
+			else ImGui::TextDisabled("this name");
+			ImGui::PopID();
+		};
+		auto beginHashes = [](const char* id)
+		{
+			if (!ImGui::BeginTable(id, 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) return false;
+			ImGui::TableSetupColumn("Hash");
+			ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 11);
+			ImGui::TableSetupColumn("##copy");
+			ImGui::TableSetupColumn("Known as", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableHeadersRow();
+			return true;
+		};
+		const char* tip32 = "Attrib's hash: class, field and collection keys, vault names, StringKey and key values";
+		const char* tipBin = "The games' bStringHash: type_bStringHash values (part names, textures, messages)";
+		const char* tip64 = "The early Most Wanted demos' 64-bit keys";
+
+		ImGui::SeparatorText("Hash Text");
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		ImGui::InputTextWithHint("##hashtext", "a name to hash: 911gt3, ENGINE_TORQUE, WHEEL_TIRE_LARGE...", &hashText_);
+		const uint32_t h32 = StringHash32(hashText_), hBin = BinHash(hashText_);
+		const uint64_t h64 = StringHash64(hashText_);
+		if (beginHashes("##hashes"))
+		{
+			hashRow("StringHash32", hex32(h32), names ? names->find(h32) : nullptr, hashText_, tip32);
+			hashRow("bStringHash", hex32(hBin), binNames ? binNames->find(hBin) : nullptr, hashText_, tipBin);
+			hashRow("StringHash64", hex64(h64), names ? names->find64(h64) : nullptr, hashText_, tip64);
+			ImGui::EndTable();
+		}
+		if (!hashText_.empty() && names)
+		{
+			const std::string* known = names->find(h32);
+			if (known && *known != hashText_)
+				ImGui::TextColored(kWarn, "Another name has this StringHash32: the name list knows it as %s.", known->c_str());
+			ImGui::BeginDisabled(known != nullptr);
+			if (ImGui::Button("Remember This Name"))
+			{
+				const size_t added = keepUserNames({ hashText_ });
+				log(LogLevel::Info, "Remembered the name " + hashText_ + " (" + hex32(h32) + ")" +
+					(added ? " in " + userKeysPath_ : std::string(" for this session")));
+				structureChanged(); // tree labels show it now
+			}
+			ImGui::EndDisabled();
+			ImGui::SetItemTooltip("%s", known ? "The name list has a name for this hash already."
+										   : "Adds it to the names in user_keys.txt, so a key with this hash shows by name.");
+			if (db_->hasSchema())
+			{
+				ImGui::TextDisabled("In this database (by its StringHash32):");
+				ImGui::PushID("text");
+				uses(h32);
+				ImGui::PopID();
+			}
+		}
+
+		ImGui::SeparatorText("Look Up a Key");
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		ImGui::InputTextWithHint("##lookup", "a key in hex: 0x0D85E4A9 (16 digits for a 64-bit key)", &hashLookup_);
+		std::string digits;
+		for (char ch : hashLookup_)
+			if (!std::isspace(static_cast<unsigned char>(ch))) digits += ch;
+		if (digits.size() > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) digits = digits.substr(2);
+		const bool hex = !digits.empty() && digits.size() <= 16 &&
+			std::all_of(digits.begin(), digits.end(), [](char ch) { return std::isxdigit(static_cast<unsigned char>(ch)) != 0; });
+		if (!digits.empty() && !hex)
+			ImGui::TextColored(kWarn, "Type the key in hex, up to 16 digits, with or without 0x. To hash a name, type it above.");
+		else if (hex && names)
+		{
+			const uint64_t key = std::stoull(digits, nullptr, 16);
+			if (digits.size() > 8)
+			{
+				const std::string* n64 = names->find64(key);
+				ImGui::Text("StringHash64 %s: %s", hex64(key).c_str(), n64 ? n64->c_str() : "no name known");
+				if (n64)
+				{
+					ImGui::TextDisabled("In this database (by its StringHash32):");
+					ImGui::PushID("lookup64");
+					uses(StringHash32(*n64));
+					ImGui::PopID();
+				}
+			}
+			else
+			{
+				const uint32_t key32 = uint32_t(key);
+				const std::string* n = names->find(key32);
+				const std::string* b = binNames->find(key32);
+				ImGui::Text("As StringHash32: %s", n ? n->c_str() : "no name known");
+				ImGui::Text("As bStringHash: %s", b ? b->c_str() : "no name known");
+				if (db_->hasSchema())
+				{
+					ImGui::TextDisabled("In this database:");
+					ImGui::PushID("lookup");
+					uses(key32);
+					ImGui::PopID();
+				}
+				else
+				{
+					ImGui::TextDisabled("Open a database to see what has this key.");
 				}
 			}
 		}
