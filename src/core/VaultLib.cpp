@@ -282,6 +282,46 @@ namespace attrib::vaultlib
 		cls.layoutSize = fieldsEnd;
 	}
 
+	void DropEmptyVaults(LoadedPack& pack, const Database& db)
+	{
+		auto empty = [](const Vault& v)
+		{
+			return v.raw.exports.empty() && v.collections.empty() && v.classes.empty() && !v.isDatabase;
+		};
+		if (std::all_of(pack.vaults.begin(), pack.vaults.end(), [&](const auto& v) { return empty(*v); })) return;
+		std::vector<std::string> dropped;
+		for (auto it = pack.vaults.begin(); it != pack.vaults.end();)
+		{
+			Vault& v = **it;
+			if (!v.vaultLib || !empty(v))
+			{
+				++it;
+				continue;
+			}
+			if (const std::vector<Collection*> naming = CollectionsNamingVault(db, v.name); !naming.empty())
+			{
+				const Collection& c = *naming.front();
+				Warn(v, "It is empty, as VaultLib leaves a vault whose collections were deleted. It stays, since " +
+					db.names().format(c.classKey) + "/" + db.names().format(c.key) + " names it as its gameplayvault, and the game loads it by that name.");
+				++it;
+				continue;
+			}
+			dropped.push_back(v.name);
+			it = pack.vaults.erase(it);
+		}
+		if (dropped.empty()) return;
+		std::string names;
+		for (size_t i = 0; i < dropped.size() && i < 3; ++i) names += (i ? ", " : "") + dropped[i];
+		if (dropped.size() > 3) names += " and " + std::to_string(dropped.size() - 3) + " more";
+		const bool one = dropped.size() == 1;
+		pack.warnings.push_back((one ? "The vault " + names + " is" : std::to_string(dropped.size()) + " vaults (" + names + ") are") +
+			" empty and left out: VaultLib leaves a vault whose collections were deleted (Attribulator's delete_node, OGVI's Delete), and no "
+			"gameplayvault names " + (one ? "it" : "them") + ", so the game never loads " + (one ? "it" : "them") +
+			". The games' files have no empty vault; saving writes the pack without " + (one ? "it" : "them") + ".");
+		pack.droppedVaults.insert(pack.droppedVaults.end(), dropped.begin(), dropped.end());
+		pack.dirty = true;
+	}
+
 	bool MarkedPack(const std::string& path)
 	{
 		try

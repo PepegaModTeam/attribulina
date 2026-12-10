@@ -314,6 +314,10 @@ namespace attrib
 		uint32_t align = 0x40; // of its blocks (PackFile::align)
 		std::vector<std::unique_ptr<Vault>> vaults; // pack order
 		bool dirty = false;
+		// Vaults of the file that loading left out (vaultlib::DropEmptyVaults),
+		// and what it said of them; PackWarnings lists these before the vaults'.
+		std::vector<std::string> droppedVaults;
+		std::vector<std::string> warnings;
 	};
 
 	class Database

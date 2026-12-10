@@ -634,6 +634,7 @@ namespace attrib
 	std::vector<std::string> PackWarnings(const LoadedPack& pack)
 	{
 		std::vector<std::pair<std::string, std::vector<std::string>>> warned;
+		std::vector<std::string> out = pack.warnings;
 		for (const auto& v : pack.vaults)
 		{
 			std::vector<std::string> own = v->warnings;
@@ -645,7 +646,6 @@ namespace attrib
 				else it->second.push_back(v->name);
 			}
 		}
-		std::vector<std::string> out;
 		for (const auto& [w, vaults] : warned)
 		{
 			if (vaults.size() == 1)
@@ -737,8 +737,23 @@ namespace attrib
 			v->name = pv.name;
 			v->pack = pack.get();
 			v->raw = ParseRawVault(pv.name, std::move(pv.bin), std::move(pv.vlt));
-			vaultlib::RepairHeader(*v, target_);
 			pack->vaults.push_back(std::move(v));
+		}
+		// An empty vault (RawVault.cpp) has no export table to show Most Wanted's
+		// layout by: it takes the layout of the pack's vaults, else the open
+		// database's, so the header repair and the writer treat it as them.
+		const RawVault* like = nullptr;
+		auto findLike = [&](const LoadedPack& p)
+		{
+			for (const auto& v : p.vaults)
+				if (!like && !v->raw.exports.empty()) like = &v->raw;
+		};
+		findLike(*pack);
+		for (const auto& p : packs_) findLike(*p);
+		for (auto& v : pack->vaults)
+		{
+			if (v->raw.exports.empty() && like) v->raw.mostWantedLayout = like->mostWantedLayout;
+			vaultlib::RepairHeader(*v, target_);
 		}
 		// Schema first: a pack may hold the db vault after others.
 		std::vector<Vault*> order;
@@ -751,6 +766,8 @@ namespace attrib
 		});
 		for (Vault* v : order)
 			loadVault(*v);
+		// Once the collections are read: they name the vaults the game loads.
+		vaultlib::DropEmptyVaults(*pack, *this);
 		linkParents();
 		// What the reader corrected is saved corrected (Vault::repaired).
 		for (const auto& v : pack->vaults)

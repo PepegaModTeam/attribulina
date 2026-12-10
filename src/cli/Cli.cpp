@@ -928,7 +928,7 @@ which decides how values read; lines that fail come out as comments.
 				size_t vaults = 0, packs = 0;
 				for (const auto& pk : db->packs())
 				{
-					size_t here = 0;
+					size_t here = pk->droppedVaults.size(); // VaultLib's empty vaults
 					for (const auto& v : pk->vaults) here += v->repaired;
 					vaults += here;
 					packs += here != 0;

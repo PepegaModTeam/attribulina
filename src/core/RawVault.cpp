@@ -60,7 +60,7 @@ namespace attrib
 			off += c.size;
 		}
 
-		bool haveExp = false, havePtr = false, haveDep = false;
+		bool haveExp = false, havePtr = false, haveDep = false, haveDat = false;
 		for (const RawChunk& c : v.vltChunks)
 		{
 			if (c.id == kDepN) haveDep = true;
@@ -107,6 +107,7 @@ namespace attrib
 			}
 			else if (c.id == kDatN)
 			{
+				haveDat = true;
 				v.datOffset = p;
 				v.datSize = n;
 			}
@@ -210,8 +211,15 @@ namespace attrib
 				}
 			}
 		}
-		if (!haveExp || !havePtr || v.datSize == 0)
+		if (!haveExp || !havePtr || !haveDat)
 			throw FormatError("vault " + v.name + " is missing DatN, ExpN or PtrN");
+		// A DatN with nothing in it is an empty vault: no exports, and PtrN only
+		// selects the blocks. VaultLib writes a vault so when a mod has deleted
+		// all its collections (a Most Wanted gameplay.bin OGVI saved held 112),
+		// and vaultlib::DropEmptyVaults repairs it. The games' files have none;
+		// the writer pads an empty DatN to 16.
+		if (v.datSize == 0 && !v.exports.empty())
+			throw FormatError("vault " + v.name + " has exports but an empty DatN");
 
 		// bin: StrE chunk first
 		const ByteReader br = v.binReader();

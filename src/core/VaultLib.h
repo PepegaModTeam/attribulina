@@ -60,6 +60,16 @@
 //     leaves them out or lays them out again, as it always does.
 //   - mNumClasses, mDefaultDataSize, entries by field name, children in
 //     reverse: read and kept, as the game reads them.
+//   - Empty vaults: a DatN with nothing in it, no exports, a PtrN that only
+//     selects the blocks. Attribulator's delete_node, which OGVI's Delete
+//     runs, never removes the vault it empties (DatabaseHelper.RemoveCollection;
+//     only change_vault does), so a mod that deleted races keeps their vaults:
+//     a Most Wanted gameplay.bin OGVI saved held 112, none of them named. The
+//     games' files have no empty vault, and every vault of a retail gameplay
+//     pack is some element's gameplayvault, by which the game loads it. One
+//     that no gameplayvault names is left out of the pack (DropEmptyVaults),
+//     which loads dirty; one that is named stays, with a warning, as the game
+//     asks for it.
 //   - World's event vaults saved by OGVI as VPAKs in the folder above
 //     gc.vaults, without their VaultData export (Attribulator's own WorldProfile
 //     saves them to gameplay\ in the event vault format): FolderPacks loads such
@@ -103,6 +113,13 @@ namespace attrib::vaultlib
 
 	// After the collections and classes of a Vault::vaultLib vault are read.
 	void RepairValues(Vault& v, const Database& db);
+
+	// After every vault of `pack` is read, before it joins the database: its
+	// empty Vault::vaultLib vaults that no gameplayvault in `db` names are
+	// left out (LoadedPack::droppedVaults, one warning in LoadedPack::warnings,
+	// the pack dirty); a named one gets a warning. A pack holding only empty
+	// vaults keeps them: an event vault file holds its one vault.
+	void DropEmptyVaults(LoadedPack& pack, const Database& db);
 
 	// A file whose vaults VaultLib wrote (Marked), read from disk; false when
 	// it isn't a pack.
